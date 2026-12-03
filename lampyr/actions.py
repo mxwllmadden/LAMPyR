@@ -176,5 +176,8 @@ def select_rig(lampyr : Lampyr):
     )
     selected = rig_names[choice - 1]
     lampyr.config.set('rig.rig_type', selected)
+    # RigManager resolves its class during initialization; refresh it before
+    # configure_rig reads the active rig's CONFIGURATION fields.
+    lampyr.rigmanager.rig_cls = all_rig_definitions()[selected]
     click.echo(f'Selected rig: {selected}')
     configure_rig(lampyr)
