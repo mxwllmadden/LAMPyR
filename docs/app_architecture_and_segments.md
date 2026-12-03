@@ -34,7 +34,7 @@ Core package areas:
 The important runtime method is:
 
 ```python
-lampyr.run(segment_name: str, **kwargs)
+lampyr.run(segment_name, *, segment_kwargs=None, **session_kwargs)
 ```
 
 It:
@@ -42,7 +42,7 @@ It:
 1. Validates that `segment_name` exists in the behavior registry.
 2. Requires an active rig.
 3. Creates a new `Session`, injecting the active mouse ID if available.
-4. Instantiates the selected segment with `lampyr=self` and `_verbose=True`.
+4. Instantiates the selected segment with `lampyr=self`, `_verbose=True` by default, and optional `segment_kwargs` (such as an automation `deadline`). Other keyword arguments configure the `Session`.
 5. Calls `segment.run()`.
 6. Prints the session summary.
 7. Evaluates stop conditions.
