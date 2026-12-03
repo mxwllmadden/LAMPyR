@@ -10,6 +10,80 @@ import numpy as np
 import threading
 import time
 
+class SoundDeviceInterface(AbstractInterface):
+    """Play registered NumPy waveforms and save WAV copies as session data."""
+
+    def setup(self, samplerate=44100):
+        if type(samplerate) is not int or samplerate <= 0:
+            raise ValueError("samplerate must be a positive integer")
+        self.samplerate = samplerate
+        self.sounds = {}
+        self.sound_files = {}
+        self._sounddevice = None
+        self.data = InterfaceData(report_values=[])
+
+    def start(self):
+        import sounddevice as sd
+        self._sounddevice = sd
+
+    def stop(self):
+        if self._sounddevice is not None:
+            self._sounddevice.stop()
+
+    def createsound(self, id, sound):
+        """Register a mono or stereo float waveform and save a PCM WAV copy.
+
+        Waveforms must be NumPy arrays with shape ``(frames,)`` or
+        ``(frames, channels)`` (one or two channels), finite samples in
+        ``[-1, 1]``, and use this interface's configured sample rate.
+        """
+        if id in self.sounds:
+            raise ValueError(f"Sound id {id!r} is already registered")
+        channels = 1 if sound.ndim == 1 else sound.shape[1]
+        waveform = np.ascontiguousarray(sound, dtype=np.float32)
+        # The data manager moves this WAV into session storage.
+        import os
+        import tempfile
+        import wave
+        from lampyr.primatives import uniqueid
+
+        sound_file_id = uniqueid("CustomSound", id)
+        filename = f"{sound_file_id}.wav"
+        filepath = os.path.join(tempfile.gettempdir(), filename)
+        pcm = np.where(waveform < 0, waveform * 32768, waveform * 32767)
+        pcm = np.asarray(np.rint(pcm), dtype="<i2")
+        with wave.open(filepath, "wb") as wav_file:
+            wav_file.setnchannels(channels)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(self.samplerate)
+            wav_file.writeframes(pcm.tobytes())
+
+        self.sounds[id] = waveform
+        self.sound_files[id] = filepath
+        self.register_extendeddatafile(filepath, "custom_sound")
+        return filepath
+
+    def playsound(self, id):
+        """Start nonblocking playback of a registered sound."""
+        if self._sounddevice is None:
+            import sounddevice as sd
+            self._sounddevice = sd
+        try:
+            sound = self.sounds[id]
+        except KeyError:
+            raise KeyError(f"No sound registered with id {id!r}") from None
+        self._sounddevice.play(sound, samplerate=self.samplerate, blocking=False)
+
+    def disconnect(self):
+        self.stop()
+        self._sounddevice = None
+
+    def dump(self):
+        return {
+            "SAMPLERATE": self.samplerate,
+            "SOUNDS": list(self.sounds),
+        }
+
 class SerialInterface_ArduinoTRV(AbstractInterface):
     def setup(self, baud=115200, timeout=1):
         self.baud = baud
