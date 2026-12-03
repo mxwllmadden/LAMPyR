@@ -73,8 +73,8 @@ not a current validation result.
     attempts, and already claimed sessions so retries do not repeat them.
     The wait exits on coordination shutdown and uses short event waits for
     responsive aborts. Normal exhaustion still ends iteration; idle polling for
-    new work is not enabled. No overall run deadline or scheduled-window end is
-    enforced during discovery/waiting yet.
+    new work is not enabled. Discovery/waiting intentionally does not check the
+    deadline; only the execution loop checks it after a job finishes.
   - Debug logging traces discovery pass numbers and candidate counts, completion/
     applicability skips, reservation attempts/conflicts/acquisition/release,
     context loading, colony-blocked waits, retry wakeups, shutdown, and exhaustion.
@@ -90,6 +90,14 @@ not a current validation result.
   and close the iterator. Colony/session `Job.run()` now publishes managed
   outputs before returning successfully; the automation recording session is
   saved separately during shutdown.
+- `AutomationSegment.deadline` is an optional finite Unix timestamp (default
+  None). The single cutoff check lives at the end of the execution-loop body,
+  after publication/completion marking or a reported job failure. At/after the
+  deadline the loop breaks and closes the iterator, releasing its lease. There
+  are no pre-job, discovery, source-load, or retry-wait deadline checks; a run
+  waiting for work may outlast the cutoff and finish its next job before stopping.
+- `Lampyr.run(..., segment_kwargs={...})` passes runtime options to the segment
+  constructor separately from Session parameters.
 
 ### Job outputs
 - Colony/session jobs write files into `self.output_dir`, a temporary local
@@ -171,7 +179,11 @@ not a current validation result.
 - Existing heartbeat calibration priority is preserved. Only imported concrete
   automation subclasses are selectable. A schedule launches at most one pass per
   daily window; job recurrence controls eligibility, not additional launches.
-  Deadline enforcement remains on hold, so a run/retry can outlast the window.
+  Timed launches calculate the active window's local end timestamp (including
+  overnight windows) and pass it as the segment deadline. Launch windows now
+  have inclusive starts/exclusive ends; equal times are inactive/rejected.
+  RUN AUTOMATION defaults to no deadline. The cutoff is checked only after each
+  finished job, so in-flight work and retry waits can outlast the window.
 
 ### Config
 - `Config` / `ConfigFile` accept `sync=False` (read-only, in-memory).
@@ -214,8 +226,9 @@ not a current validation result.
    - Colony jobs have versioned, daily UTC/interval completion tracking and
      automatic completion marking after successful execution. Colony contention
      now waits/retries inside the iterator; manually verify competing workers,
-     lock release/expiry, and shutdown/abort while waiting. Overall deadline
-     enforcement, including during retry waits, is on hold.
+     lock release/expiry, and shutdown/abort while waiting. Manually verify
+     graceful cutoff after successful and failed jobs and overnight-window
+     deadline propagation. Deadline-aware retry waits are intentionally excluded.
    - Arbitrary jobs run once per iterator pass under independent reservations
      keyed by slug/class name, with no completion tracking. They do not exclude
      colony/session work and must not rely on those data-access guarantees.

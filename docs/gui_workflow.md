@@ -115,17 +115,19 @@ When automated tasks are enabled, tap `SETUP TIMED AUTOMATION` to configure the 
 
 The selector's `None` button clears the configured task. It appears only in scheduling mode. `RETURN TO MAIN` exits without selecting a task, while `BACK` on the time screen returns to task selection without saving.
 
-Both ordinary ranges such as `09:00`–`10:00` and overnight ranges such as `22:00`–`02:00` are supported. An overnight window is associated with the date on which it starts.
+Both ordinary ranges such as `09:00`–`10:00` and overnight ranges such as `22:00`–`02:00` are supported. Starts are inclusive and ends are exclusive; start and end must differ. An overnight window is associated with the date on which it starts, and its deadline is the following day's end time.
 
 Automation subclasses and their jobs must be imported before `Lampyr` builds its behavior registry, normally through the configured plugin folder. The top-level `run_automation.py` example is not automatically imported by `lampyr go`.
 
-The schedule launches at most one automation pass per logical daily window. Job completion/version and daily/interval rules determine which jobs are eligible within that pass; a job's recurrence interval does not independently relaunch the TUI run. The window end currently limits launch eligibility only—it does not stop an ongoing analysis or reservation retry wait.
+The schedule launches at most one automation pass per logical daily window. Job completion/version and daily/interval rules determine which jobs are eligible within that pass; a job's recurrence interval does not independently relaunch the TUI run. Timed runs receive the window end as an absolute Unix `deadline` on `AutomationSegment`.
+
+The deadline is checked **only after each job finishes**, including result publication and successful completion marking, or after a reported job failure. If the cutoff has passed, the loop closes the iterator and returns without requesting another job. Active jobs are never interrupted. Discovery, source loading, and colony-lock retry waits do not check the deadline, so a run waiting for work can outlast the window and finish its next job before stopping.
 
 ## RUN AUTOMATION workflow: run immediately
 
 Tap `RUN AUTOMATION`, directly below `SETUP TIMED AUTOMATION`, to open **Select Automation to Run Now**. Select an imported concrete `AutomationSegment` subclass (for example, `TestAutomation`) to start it immediately. No mouse ID, time window, or task-parameter screen is requested. The `None`/clear-schedule option is not shown in this selector.
 
-Immediate launches reuse the hardware-free automation run screen, `AUTOMATION` sentinel mouse, logging, `ABORT`, output publication, and manager-restoration behavior. They do not edit the configured task/times or the schedule's `last_run_window` marker, and can run outside the scheduled window. Active runs/calibration and an already connected rig still block launch.
+Immediate launches reuse the hardware-free automation run screen, `AUTOMATION` sentinel mouse, logging, `ABORT`, output publication, and manager-restoration behavior. They have no deadline by default, do not edit the configured task/times or the schedule's `last_run_window` marker, and can run outside the scheduled window. Active runs/calibration and an already connected rig still block launch.
 
 Job completion/version and daily/interval rules remain in effect: this is **run now**, not **force rerun completed jobs**. On return, the normal heartbeat still runs and may independently launch a due scheduled pass whose window has not yet been attempted.
 

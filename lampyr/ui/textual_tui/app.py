@@ -5,7 +5,9 @@ Launched via: lampyr go
 """
 
 import ctypes
+from datetime import date, datetime, timedelta
 import inspect
+import math
 import re as _re
 import threading
 import time
@@ -115,21 +117,21 @@ def _active_scheduled_window(
     The returned ISO date is the logical window identifier.  In an overnight
     window, times after midnight therefore retain the previous day's start
     date.  ``time.localtime`` is used by default so the scheduler follows the
-    machine's local clock rather than UTC.
+    machine's local clock rather than UTC. Starts are inclusive and ends are
+    exclusive; identical start/end times define no active window.
     """
     start = _parse_local_time(start_value)
     end = _parse_local_time(end_value)
-    if start is None or end is None:
+    if start is None or end is None or start == end:
         return None
 
     if now is None:
         now = time.localtime()
     current_minutes = now.tm_hour * 60 + now.tm_min
-    from datetime import date, timedelta
 
     current_date = date(now.tm_year, now.tm_mon, now.tm_mday)
-    if start <= end:
-        if start <= current_minutes <= end:
+    if start < end:
+        if start <= current_minutes < end:
             return current_date.isoformat()
         return None
 
@@ -137,9 +139,28 @@ def _active_scheduled_window(
     # yesterday's start date after midnight.
     if current_minutes >= start:
         return current_date.isoformat()
-    if current_minutes <= end:
+    if current_minutes < end:
         return (current_date - timedelta(days=1)).isoformat()
     return None
+
+
+def _scheduled_window_deadline(start_value, end_value, now=None) -> float | None:
+    """Return the active window's exclusive end as a local-time Unix timestamp."""
+    if now is None:
+        now = time.localtime()
+    window = _active_scheduled_window(start_value, end_value, now)
+    if window is None:
+        return None
+    start = _parse_local_time(start_value)
+    end = _parse_local_time(end_value)
+    end_date = date.fromisoformat(window)
+    if start > end:
+        end_date += timedelta(days=1)
+    # A naive local datetime resolves the end date's own DST offset, not a
+    # fixed offset copied from the time at which automation happened to launch.
+    return datetime(
+        end_date.year, end_date.month, end_date.day, end // 60, end % 60,
+    ).timestamp()
 
 
 class NumpadModal(ModalScreen):
@@ -546,6 +567,9 @@ class ScheduleTimeScreen(Screen):
                 timeout=5,
             )
             return
+        if self._start_time == self._end_time:
+            self.app.notify('Start and end times must differ.', severity='error', timeout=5)
+            return
 
         config = self.app.lampyr.config
         config.set(
@@ -666,11 +690,13 @@ class RunScreen(Screen):
             super().__init__()
             self.text = text
 
-    def __init__(self, mouseid: str, behavior: str, session_params: dict = None):
+    def __init__(self, mouseid: str, behavior: str, session_params: dict = None,
+                 *, segment_params: dict = None):
         super().__init__()
         self._mouseid = mouseid
         self._behavior = behavior
         self._session_params = session_params or {}
+        self._segment_params = segment_params or {}
         self._thread: threading.Thread | None = None
         self._animal_timer: threading.Timer | None = None
 
@@ -731,7 +757,8 @@ class RunScreen(Screen):
             self.app.lampyr.rigmanager.connect()
 
             out(f"Starting behavior: {self._behavior}")
-            self.app.lampyr.run(self._behavior, **self._session_params)
+            self.app.lampyr.run(
+                self._behavior, segment_kwargs=self._segment_params, **self._session_params)
 
         except actions.Abort:
             out("\x1b[1;31mERROR: Rig start aborted (unconfigured or uncalibrated).\x1b[0m")
@@ -802,11 +829,13 @@ class ScheduledRunScreen(RunScreen):
 
     AUTOMATION = "AUTOMATION"
 
-    def __init__(self, task_class_name: str, session_params: dict = None):
+    def __init__(self, task_class_name: str, session_params: dict = None,
+                 *, deadline: float | None = None):
         super().__init__(
             self.AUTOMATION,
             task_class_name,
             session_params=session_params,
+            segment_params={'deadline': deadline},
         )
         self._previous_rigmanager: RigManager | None = None
         self._automation_rigmanager: RigManager | None = None
@@ -827,6 +856,11 @@ class ScheduledRunScreen(RunScreen):
         lampyr.rigmanager = manager
         self.post_message(RunScreen.LogOutput(
             'Using hardware-free AutomationRig; saved rig selection is unchanged.'))
+        deadline = self._segment_params.get('deadline')
+        if deadline is not None:
+            cutoff = time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(deadline))
+            self.post_message(RunScreen.LogOutput(
+                f'Graceful automation cutoff: {cutoff}; an active job may finish.'))
 
     def _load_mouse(self) -> None:
         """Create the AUTOMATION mouse if necessary, then make it active."""
@@ -1006,10 +1040,20 @@ class LampyrApp(App):
         """Launch the configured automation without changing its schedule marker."""
         if not isinstance(self.screen, MainScreen):
             return False
-        return self.start_automation_run(self.lampyr.config.get("lampyr.automated_task.task"))
+        deadline = _scheduled_window_deadline(
+            self.lampyr.config.get('lampyr.automated_task.start_time'),
+            self.lampyr.config.get('lampyr.automated_task.end_time'),
+        )
+        if deadline is None:
+            return False
+        return self.start_automation_run(
+            self.lampyr.config.get('lampyr.automated_task.task'), deadline=deadline)
 
-    def start_automation_run(self, task_class_name: str) -> bool:
-        """Launch selected automation without writing scheduling configuration."""
+    def start_automation_run(self, task_class_name: str, *, deadline: float | None = None) -> bool:
+        """Launch selected automation, unlimited unless a graceful cutoff is supplied."""
+        if deadline is not None:
+            if type(deadline) not in (int, float) or not math.isfinite(deadline):
+                raise ValueError('deadline must be None or a finite Unix timestamp')
         selecting_automation = (
             isinstance(self.screen, BehaviorSelectScreen)
             and self.screen._automation and not self.screen._scheduling
@@ -1039,7 +1083,7 @@ class LampyrApp(App):
                     timeout=5,
                 )
             return False
-        self.push_screen(ScheduledRunScreen(task_class_name))
+        self.push_screen(ScheduledRunScreen(task_class_name, deadline=deadline))
         return True
 
     def _show_numpad(self, prompt: str) -> None:

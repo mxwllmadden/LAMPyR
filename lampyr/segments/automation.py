@@ -14,6 +14,7 @@ from pathlib import Path, PureWindowsPath
 import shutil
 import stat
 import tempfile
+import time
 import traceback
 from lampyr.primatives import Session
 from lampyr.segments.abstract import Segment
@@ -30,6 +31,7 @@ class AutomationSegment(Segment):
     session analysis.
     """
     joblist : tuple = None
+    deadline: float | None = None
     _colonyjobs: tuple = field(default=(), init=False, repr=False)
     _sessionjobs: tuple = field(default=(), init=False, repr=False)
     _arbitraryjobs: tuple = field(default=(), init=False, repr=False)
@@ -41,6 +43,9 @@ class AutomationSegment(Segment):
         """Extend base dump configuration to represent job classes as a string."""
         super()._configure()
         self._dump_reducetorepresentations += ['joblist']
+        if self.deadline is not None and (
+                type(self.deadline) not in (int, float) or not math.isfinite(self.deadline)):
+            raise ValueError('deadline must be None or a finite Unix timestamp')
 
     def execute(self):
         self.log_notice('Classifying Jobs')
@@ -59,21 +64,23 @@ class AutomationSegment(Segment):
                         job.run()
                     except Exception:
                         self.log_error(
-                            f'Job {job.name} failed; skipping completion and '
-                            f'continuing to the next job.\n{traceback.format_exc()}')
-                        continue
-                    if self._joblease.lost:
-                        raise RuntimeError("Automation job reservation was lost")
-                    # Match the class-level identity used during discovery.
-                    job_class = type(job)
-                    jobid = job_class.slug or job_class.__name__
-                    if isinstance(job, ColonyJob):
-                        self.rig.colonyjobtracker.mark_completed(jobid, job_class.version)
-                    elif isinstance(job, SessionJob):
-                        self.rig.sessionjobtracker.mark_completed(
-                            jobid, job_class.version, job.source_session_id)
+                            f'Job {job.name} failed; skipping completion.\n{traceback.format_exc()}')
+                    else:
+                        if self._joblease.lost:
+                            raise RuntimeError("Automation job reservation was lost")
+                        # Match the class-level identity used during discovery.
+                        job_class = type(job)
+                        jobid = job_class.slug or job_class.__name__
+                        if isinstance(job, ColonyJob):
+                            self.rig.colonyjobtracker.mark_completed(jobid, job_class.version)
+                        elif isinstance(job, SessionJob):
+                            self.rig.sessionjobtracker.mark_completed(
+                                jobid, job_class.version, job.source_session_id)
                 finally:
                     del job
+                if self.deadline is not None and time.time() >= self.deadline:
+                    self.log_notice('Automation deadline reached; stopping after the finished job.')
+                    break
 
     def request_newjob(self, retry_interval=30.0):
         """Yield initialized jobs, waiting and retrying when colony work blocks us.
@@ -85,8 +92,10 @@ class AutomationSegment(Segment):
         jobs, arbitrary-job attempts, or already claimed sessions in this iterator.
         Waiting holds no reservation or coordination gate, responds to aborts,
         and ends iteration if coordination shuts down. Ordinary exhaustion still
-        ends iteration; this is not continuous polling for new work. No overall
-        run deadline or scheduled-window end is enforced here yet.
+        ends iteration; this is not continuous polling for new work. The iterator
+        does not enforce deadlines; execute() checks only after a job finishes,
+        including publication and successful completion marking. Discovery and
+        retry waits can therefore continue past the cutoff.
         Colony jobs are filtered by version and daily UTC/interval completion;
         completion is rechecked after acquiring each reservation. Arbitrary jobs
         are attempted once per pass with independent reservations by slug/class
