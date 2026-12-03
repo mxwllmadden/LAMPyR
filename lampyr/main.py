@@ -91,7 +91,7 @@ class Lampyr:
             return self.mousemanager.mouse
         return None
 
-    def run(self, segment_name: str, **kwargs):
+    def run(self, segment_name: str, *, segment_kwargs: dict = None, **kwargs):
         """
         Create a session and run the named behaviour segment.
 
@@ -104,6 +104,10 @@ class Lampyr:
         ----------
         segment_name : str
             Name of a registered behaviour class in :attr:`behaviors`.
+        segment_kwargs : dict, optional
+            Runtime arguments passed to the segment constructor, such as an
+            AutomationSegment deadline. These are not passed to Session.
+            The Lampyr context is always supplied by this method.
         **kwargs
             Additional keyword arguments forwarded to
             :class:`~lampyr.primatives.Session`.
@@ -125,11 +129,13 @@ class Lampyr:
             raise RuntimeError(
                 'Segments cannot be run without an active rig')
             
+        segment_options = {} if segment_kwargs is None else dict(segment_kwargs)
+        if 'lampyr' in segment_options:
+            raise ValueError('segment_kwargs cannot override the Lampyr context')
+        segment_options.setdefault('_verbose', True)
         self.datamanager._backupmice()
         self._createsession(**kwargs)
-        behav = self.behaviors[segment_name](lampyr=self,
-                                             _verbose=True
-                                             )
+        behav = self.behaviors[segment_name](lampyr=self, **segment_options)
         stopcodes = []
         try:
             behav.run()
