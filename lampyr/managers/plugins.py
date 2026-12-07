@@ -11,6 +11,7 @@ from pathlib import Path
 
 class PluginManager(AbstractManager):
       def start(self):
+          self._plugin_modules = []
           if self.config.get('lampyr.plugin_folder') is None:
               return
           self._load_directory()
@@ -24,3 +25,4 @@ class PluginManager(AbstractManager):
             spec = importlib.util.spec_from_file_location(f"plugin_{path.stem}", path)
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
+            self._plugin_modules.append(mod)
