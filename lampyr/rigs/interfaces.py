@@ -13,7 +13,7 @@ import time
 class SoundDeviceInterface(AbstractInterface):
     """Play registered NumPy waveforms and save WAV copies as session data."""
 
-    def setup(self, samplerate=44100):
+    def setup(self, samplerate=48000):
         if type(samplerate) is not int or samplerate <= 0:
             raise ValueError("samplerate must be a positive integer")
         self.samplerate = samplerate
@@ -83,6 +83,59 @@ class SoundDeviceInterface(AbstractInterface):
             "SAMPLERATE": self.samplerate,
             "SOUNDS": list(self.sounds),
         }
+
+
+class PsychToolboxAudioInterface(SoundDeviceInterface):
+    """Play registered waveforms using Psychtoolbox's PsychPortAudio."""
+
+    def setup(self, samplerate=48000, deviceid=None, latencyclass=1):
+        super().setup(samplerate=samplerate)
+        self.deviceid = deviceid
+        self.latencyclass = latencyclass
+        self._psychtoolbox = None
+        self._audio_handle = None
+
+    def start(self):
+        if self._audio_handle is not None:
+            return
+        import psychtoolbox.audio as pta
+
+        self._psychtoolbox = pta
+        deviceid = [] if self.deviceid is None else self.deviceid
+        self._audio_handle = pta.PsychPortAudio(
+            'Open', deviceid, 1, self.latencyclass, self.samplerate, 2)
+
+    def stop(self):
+        if self._audio_handle is not None:
+            self._psychtoolbox.PsychPortAudio('Stop', self._audio_handle)
+
+    def playsound(self, id):
+        """Start nonblocking playback of a registered sound."""
+        try:
+            sound = self.sounds[id]
+        except KeyError:
+            raise KeyError(f"No sound registered with id {id!r}") from None
+        if self._audio_handle is None:
+            self.start()
+
+        # PsychPortAudio expects channels x frames; this interface opens a
+        # two-channel output stream, so duplicate mono waveforms to both sides.
+        if sound.ndim == 1:
+            buffer = np.repeat(sound[np.newaxis, :], 2, axis=0)
+        else:
+            buffer = sound.T
+        self.stop()
+        self._psychtoolbox.PsychPortAudio(
+            'FillBuffer', self._audio_handle, buffer)
+        self._psychtoolbox.PsychPortAudio('Start', self._audio_handle, 1, 0, 0)
+
+    def disconnect(self):
+        if self._audio_handle is not None:
+            self.stop()
+            self._psychtoolbox.PsychPortAudio('Close', self._audio_handle)
+        self._audio_handle = None
+        self._psychtoolbox = None
+
 
 class SerialInterface_ArduinoTRV(AbstractInterface):
     def setup(self, baud=115200, timeout=1):
