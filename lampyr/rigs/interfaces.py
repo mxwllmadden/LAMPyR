@@ -10,25 +10,36 @@ import numpy as np
 import threading
 import time
 
-class SoundDeviceInterface(AbstractInterface):
-    """Play registered NumPy waveforms and save WAV copies as session data."""
+class PsychToolboxAudioInterface(AbstractInterface):
+    """Play registered NumPy waveforms with Psychtoolbox PsychPortAudio."""
 
-    def setup(self, samplerate=48000):
+    def setup(self, samplerate=48000, deviceid=None, latencyclass=1):
         if type(samplerate) is not int or samplerate <= 0:
             raise ValueError("samplerate must be a positive integer")
         self.samplerate = samplerate
+        self.deviceid = deviceid
+        self.latencyclass = latencyclass
         self.sounds = {}
         self.sound_files = {}
-        self._sounddevice = None
+        self._psychtoolbox = None
+        self._audio_handle = None
+        self._playing = False
         self.data = InterfaceData(report_values=[])
 
     def start(self):
-        import sounddevice as sd
-        self._sounddevice = sd
+        if self._audio_handle is not None:
+            return
+        import psychtoolbox.audio as pta
+
+        self._psychtoolbox = pta
+        deviceid = [] if self.deviceid is None else self.deviceid
+        self._audio_handle = pta.PsychPortAudio(
+            'Open', deviceid, 1, self.latencyclass, self.samplerate, 2)
 
     def stop(self):
-        if self._sounddevice is not None:
-            self._sounddevice.stop()
+        if self._audio_handle is not None and self._playing:
+            self._psychtoolbox.PsychPortAudio('Stop', self._audio_handle)
+        self._playing = False
 
     def createsound(self, id, sound):
         """Register a mono or stereo float waveform and save a PCM WAV copy.
@@ -58,25 +69,40 @@ class SoundDeviceInterface(AbstractInterface):
             wav_file.setframerate(self.samplerate)
             wav_file.writeframes(pcm.tobytes())
 
-        self.sounds[id] = waveform
+        # Store the playback buffer in PsychPortAudio's frames x channels
+        # format. Mono sounds are duplicated across the interface's stereo
+        # output; the saved WAV retains its original channel count.
+        playback_waveform = (
+            np.repeat(waveform[:, np.newaxis], 2, axis=1)
+            if waveform.ndim == 1 else waveform
+        )
+        self.sounds[id] = np.ascontiguousarray(playback_waveform, dtype=np.float32)
         self.sound_files[id] = filepath
         self.register_extendeddatafile(filepath, "custom_sound")
         return filepath
 
     def playsound(self, id):
         """Start nonblocking playback of a registered sound."""
-        if self._sounddevice is None:
-            import sounddevice as sd
-            self._sounddevice = sd
         try:
-            sound = self.sounds[id]
+            buffer = self.sounds[id]
         except KeyError:
             raise KeyError(f"No sound registered with id {id!r}") from None
-        self._sounddevice.play(sound, samplerate=self.samplerate, blocking=False)
+        if self._audio_handle is None:
+            self.start()
+
+        self.stop()
+        self._psychtoolbox.PsychPortAudio(
+            'FillBuffer', self._audio_handle, buffer)
+        self._psychtoolbox.PsychPortAudio('Start', self._audio_handle, 1, 0, 0)
+        self._playing = True
 
     def disconnect(self):
-        self.stop()
-        self._sounddevice = None
+        if self._audio_handle is not None:
+            self.stop()
+            self._psychtoolbox.PsychPortAudio('Close', self._audio_handle)
+        self._audio_handle = None
+        self._psychtoolbox = None
+        self._playing = False
 
     def dump(self):
         return {
@@ -85,56 +111,8 @@ class SoundDeviceInterface(AbstractInterface):
         }
 
 
-class PsychToolboxAudioInterface(SoundDeviceInterface):
-    """Play registered waveforms using Psychtoolbox's PsychPortAudio."""
-
-    def setup(self, samplerate=48000, deviceid=None, latencyclass=1):
-        super().setup(samplerate=samplerate)
-        self.deviceid = deviceid
-        self.latencyclass = latencyclass
-        self._psychtoolbox = None
-        self._audio_handle = None
-
-    def start(self):
-        if self._audio_handle is not None:
-            return
-        import psychtoolbox.audio as pta
-
-        self._psychtoolbox = pta
-        deviceid = [] if self.deviceid is None else self.deviceid
-        self._audio_handle = pta.PsychPortAudio(
-            'Open', deviceid, 1, self.latencyclass, self.samplerate, 2)
-
-    def stop(self):
-        if self._audio_handle is not None:
-            self._psychtoolbox.PsychPortAudio('Stop', self._audio_handle)
-
-    def playsound(self, id):
-        """Start nonblocking playback of a registered sound."""
-        try:
-            sound = self.sounds[id]
-        except KeyError:
-            raise KeyError(f"No sound registered with id {id!r}") from None
-        if self._audio_handle is None:
-            self.start()
-
-        # PsychPortAudio expects channels x frames; this interface opens a
-        # two-channel output stream, so duplicate mono waveforms to both sides.
-        if sound.ndim == 1:
-            buffer = np.repeat(sound[np.newaxis, :], 2, axis=0)
-        else:
-            buffer = sound.T
-        self.stop()
-        self._psychtoolbox.PsychPortAudio(
-            'FillBuffer', self._audio_handle, buffer)
-        self._psychtoolbox.PsychPortAudio('Start', self._audio_handle, 1, 0, 0)
-
-    def disconnect(self):
-        if self._audio_handle is not None:
-            self.stop()
-            self._psychtoolbox.PsychPortAudio('Close', self._audio_handle)
-        self._audio_handle = None
-        self._psychtoolbox = None
+# Retain the old name as a compatibility alias; playback now uses Psychtoolbox.
+SoundDeviceInterface = PsychToolboxAudioInterface
 
 
 class SerialInterface_ArduinoTRV(AbstractInterface):
