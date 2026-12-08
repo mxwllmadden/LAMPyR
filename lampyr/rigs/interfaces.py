@@ -35,39 +35,45 @@ class PsychToolboxAudioInterface(AbstractInterface):
         deviceid = [] if self.deviceid is None else self.deviceid
         self._audio_handle = pta.PsychPortAudio(
             'Open', deviceid, 1, self.latencyclass, self.samplerate, 2)
+        # Unity gain for this stream; does not change the OS/device volume.
+        pta.PsychPortAudio('Volume', self._audio_handle, 1.0)
 
     def stop(self):
         if self._audio_handle is not None and self._playing:
             self._psychtoolbox.PsychPortAudio('Stop', self._audio_handle)
         self._playing = False
 
-    def createsound(self, id, sound):
-        """Register a mono or stereo float waveform and save a PCM WAV copy.
+    def createsound(self, id, sound, *, save_wav=True):
+        """Register a waveform, optionally saving a PCM WAV as session data.
 
         Waveforms must be NumPy arrays with shape ``(frames,)`` or
         ``(frames, channels)`` (one or two channels), finite samples in
         ``[-1, 1]``, and use this interface's configured sample rate.
+        With ``save_wav=False``, register playback only: no file is created
+        or registered. Return the WAV path if saved, otherwise None.
         """
         if id in self.sounds:
             raise ValueError(f"Sound id {id!r} is already registered")
         channels = 1 if sound.ndim == 1 else sound.shape[1]
         waveform = np.ascontiguousarray(sound, dtype=np.float32)
-        # The data manager moves this WAV into session storage.
-        import os
-        import tempfile
-        import wave
-        from lampyr.primatives import uniqueid
+        filepath = None
+        if save_wav:
+            # The data manager moves this WAV into session storage.
+            import os
+            import tempfile
+            import wave
+            from lampyr.primatives import uniqueid
 
-        sound_file_id = uniqueid("CustomSound", id)
-        filename = f"{sound_file_id}.wav"
-        filepath = os.path.join(tempfile.gettempdir(), filename)
-        pcm = np.where(waveform < 0, waveform * 32768, waveform * 32767)
-        pcm = np.asarray(np.rint(pcm), dtype="<i2")
-        with wave.open(filepath, "wb") as wav_file:
-            wav_file.setnchannels(channels)
-            wav_file.setsampwidth(2)
-            wav_file.setframerate(self.samplerate)
-            wav_file.writeframes(pcm.tobytes())
+            sound_file_id = uniqueid("CustomSound", id)
+            filename = f"{sound_file_id}.wav"
+            filepath = os.path.join(tempfile.gettempdir(), filename)
+            pcm = np.where(waveform < 0, waveform * 32768, waveform * 32767)
+            pcm = np.asarray(np.rint(pcm), dtype="<i2")
+            with wave.open(filepath, "wb") as wav_file:
+                wav_file.setnchannels(channels)
+                wav_file.setsampwidth(2)
+                wav_file.setframerate(self.samplerate)
+                wav_file.writeframes(pcm.tobytes())
 
         # Store the playback buffer in PsychPortAudio's frames x channels
         # format. Mono sounds are duplicated across the interface's stereo
@@ -77,8 +83,9 @@ class PsychToolboxAudioInterface(AbstractInterface):
             if waveform.ndim == 1 else waveform
         )
         self.sounds[id] = np.ascontiguousarray(playback_waveform, dtype=np.float32)
-        self.sound_files[id] = filepath
-        self.register_extendeddatafile(filepath, "custom_sound")
+        if save_wav:
+            self.sound_files[id] = filepath
+            self.register_extendeddatafile(filepath, "custom_sound")
         return filepath
 
     def playsound(self, id):
