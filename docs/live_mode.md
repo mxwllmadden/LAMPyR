@@ -112,10 +112,19 @@ cleanup stages even after an earlier stage fails.
 
 ## Failures and limitations
 
-A preview source error stops preview and reports the failure in the TUI/window.
-If cleanup succeeded, tasks can still run without preview. Restart `lampyr live`
-to retry preview. A display failure alone disables the optional window rather
-than intentionally terminating a behavioral task.
+Empty camera reads do **not** disable preview or release the rig. While idle,
+preview keeps polling with capture and triggers active, regardless of how long
+frames are absent. Once all displayed values are stale (two seconds), the window
+clears and shows **PREVIEW PAUSED - waiting for frames; still polling**. New frames
+resume the display automatically. If only one output stalls, other fresh outputs
+remain visible. Task/calibration handoff still stops preview and releases hardware
+as usual, even when frames are absent.
+
+An actual preview source exception (rather than an empty read) stops preview and
+reports the failure in the TUI/window. If cleanup succeeded, tasks can still run
+without preview. Restart `lampyr live` to retry after such an error. A display
+failure alone disables the optional window rather than intentionally terminating
+a behavioral task.
 
 A hardware cleanup failure blocks handoff. The run screen must not call
 `Lampyr.close()` or save a session when it never acquired hardware access.

@@ -41,8 +41,8 @@ class CameraLiveOutput:
         if ok and frame is not None:
             self.last_frame = time.monotonic()
             return frame
-        if time.monotonic() - self.last_frame >= 5:
-            raise RuntimeError("No preview frames for 5s; check Arduino triggering, camera, and backend")
+        # An empty read is not a terminal failure: hardware-triggered cameras
+        # may resume later. Keep capture/trigger ownership and poll next tick.
         return None
 
     def stop(self):

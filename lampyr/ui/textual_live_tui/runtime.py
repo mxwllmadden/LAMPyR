@@ -125,9 +125,14 @@ class LiveRuntime:
                     self._latest[name] = (now, value)
             visible = {name: value for name, (when, value) in self._latest.items()
                        if now - when < 2}
-            self.status = ("LIVE MODE - PREVIEW ONLY (not recording)" if values
-                           else "LIVE MODE - no enabled outputs registered for this rig")
-            self.window.show(visible, self.status, paused=False)
+            paused = bool(values) and not visible
+            if paused:
+                self.status = "PREVIEW PAUSED - waiting for frames; still polling"
+            elif values:
+                self.status = "LIVE MODE - PREVIEW ONLY (not recording)"
+            else:
+                self.status = "LIVE MODE - no enabled outputs registered for this rig"
+            self.window.show(visible, self.status, paused=paused)
         except Exception as error:
             self.disable(error)
 
