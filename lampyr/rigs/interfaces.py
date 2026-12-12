@@ -400,7 +400,19 @@ class CameraInterface_Arducam(AbstractInterface):
     is the index of the next frame that would have been written. The report is
     only created when a dropout happens, and logging only at the start of a run
     keeps a stalled device from flooding the session file at the retry rate.
+
+    Numeric diagnostic reports time read/process/write operations, summarize
+    every 10 seconds, and record worker lifecycle events. ``dump()`` includes
+    capture properties, exception details, and any operation still in flight.
+    Existing ``cam_frame_times.unix_time`` remains the pre-read timestamp.
     """
+
+    _SLOW_OPERATION_MS = 100.0
+    _SUMMARY_INTERVAL_S = 10.0
+    _OPERATION_CODES = {1: 'read', 2: 'process', 3: 'write'}
+    _EVENT_CODES = {1: 'worker_started', 2: 'stop_requested',
+                    3: 'stop_join_timeout', 4: 'worker_exited',
+                    5: 'worker_exception'}
 
     def setup(self,
               camera_index = 0,
@@ -442,6 +454,108 @@ class CameraInterface_Arducam(AbstractInterface):
         # set during startup
         self.cap = None
         self.out = None
+        self._capture_metadata = {}
+        self._diagnostic_worker = None
+        self._active_operation = None
+        self._worker_state = 'not_started'
+        self._worker_error = None
+        self._timing_totals = self._new_timing_counters()
+        self._timing_window = self._new_timing_counters()
+
+    @staticmethod
+    def _new_timing_counters():
+        return dict(read_attempts=0, read_successes=0, read_failures=0,
+                    frames_written=0, read_ms_total=0.0, read_ms_max=0.0,
+                    process_ms_total=0.0, process_ms_max=0.0,
+                    write_ms_total=0.0, write_ms_max=0.0,
+                    read_start_interval_ms_max=0.0)
+
+    def _log_diagnostic(self, report_type, **values):
+        # InterfaceData.log_report uses one fixed schema for frame/dropout rows.
+        # Diagnostics have their own numeric columns; use the same report lock
+        # without changing that schema or the shared InterfaceData class.
+        values = dict(camera_index=self.camera_index, **values)
+        with self.data.lock:
+            report = self.data.reports.setdefault(
+                report_type, {key: [] for key in values})
+            for key, value in values.items():
+                report[key].append(value)
+
+    def _diagnostic_event(self, event_code):
+        with self.data.lock:
+            operation = self._active_operation
+        self._log_diagnostic(
+            'cam_worker_events', unix_time=time.time(), frame_num=self.idx,
+            event_code=event_code, operation_code=operation[0] if operation else 0,
+            operation_elapsed_ms=(time.perf_counter() - operation[2]) * 1000
+            if operation else 0.0)
+
+    def _begin_operation(self, code):
+        with self.data.lock:
+            if code == 1:
+                for counters in (self._timing_window, self._timing_totals):
+                    counters['read_attempts'] += 1
+            operation = (code, time.time(), time.perf_counter(), self.idx)
+            self._active_operation = operation
+        return operation
+
+    def _finish_operation(self, operation, *, read_ok=-1, frame_present=-1):
+        elapsed_ms = (time.perf_counter() - operation[2]) * 1000
+        completed = time.time()
+        stage = self._OPERATION_CODES[operation[0]]
+        with self.data.lock:
+            self._active_operation = None
+            for counters in (self._timing_window, self._timing_totals):
+                counters[f'{stage}_ms_total'] += elapsed_ms
+                counters[f'{stage}_ms_max'] = max(
+                    counters[f'{stage}_ms_max'], elapsed_ms)
+                if operation[0] == 1:
+                    key = 'read_successes' if read_ok and frame_present else 'read_failures'
+                    counters[key] += 1
+                elif operation[0] == 3:
+                    counters['frames_written'] += 1
+        if elapsed_ms >= self._SLOW_OPERATION_MS:
+            self._log_diagnostic(
+                'cam_slow_operations', unix_time=operation[1],
+                completed_unix_time=completed, frame_num=operation[3],
+                operation_code=operation[0], duration_ms=elapsed_ms,
+                read_ok=read_ok, frame_present=frame_present)
+
+    def _timing_summary(self, *, force=False):
+        now = time.perf_counter()
+        if not force and now - self._summary_started < self._SUMMARY_INTERVAL_S:
+            return
+        with self.data.lock:
+            counters = self._timing_window.copy()
+            self._timing_window = self._new_timing_counters()
+        self._log_diagnostic(
+            'cam_timing_summary', unix_time=time.time(), frame_num=self.idx,
+            window_start_unix_time=self._summary_unix,
+            window_seconds=now - self._summary_started, **counters)
+        self._summary_started = now
+        self._summary_unix = time.time()
+
+    def _capture_diagnostics(self, cv2):
+        # Read-only, best effort: unsupported driver properties must not prevent
+        # acquisition. These are backend-reported settings, not exposure proofs.
+        self._capture_metadata = {'opencv_version': getattr(cv2, '__version__', None),
+                                  'opencv_file': getattr(cv2, '__file__', None)}
+        try:
+            self._capture_metadata['backend'] = self.cap.getBackendName()
+        except Exception:
+            pass
+        for name in ('FOURCC', 'FPS', 'FRAME_WIDTH', 'FRAME_HEIGHT',
+                     'FORMAT', 'CONVERT_RGB', 'EXPOSURE', 'AUTO_EXPOSURE'):
+            try:
+                value = float(self.cap.get(getattr(cv2, 'CAP_PROP_' + name)))
+                self._capture_metadata[name] = value if np.isfinite(value) else None
+            except Exception:
+                self._capture_metadata[name] = None
+        fourcc = self._capture_metadata.get('FOURCC')
+        if fourcc is not None and fourcc > 0:
+            code = int(fourcc)
+            text = ''.join(chr((code >> (8 * i)) & 0xff) for i in range(4))
+            self._capture_metadata['fourcc_text'] = text if text.isprintable() else None
 
     def start(self):
         import os
@@ -454,6 +568,7 @@ class CameraInterface_Arducam(AbstractInterface):
             raise RuntimeError("Could not open Camera.")
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+        self._capture_diagnostics(cv2)
 
         fourcc = cv2.VideoWriter_fourcc(*"XVID")
         self.out = cv2.VideoWriter(self.tempfiletarget,
@@ -470,41 +585,83 @@ class CameraInterface_Arducam(AbstractInterface):
         self.register_extendeddatafile(self.tempfiletarget,
                                        self.data_type)
         self.thread = threading.Thread(target=self._listen, daemon=True)
+        self._diagnostic_worker = self.thread
         self.thread.start()
 
     def _listen(self):
         import cv2
         self.ready.set()
+        self._summary_started = time.perf_counter()
+        self._summary_unix = time.time()
+        with self.data.lock:
+            self._worker_state = 'running'
+        self._diagnostic_event(1)
         in_read_failure = False
-        while not self.abort_flag:
-            readtime = time.time()
-            ret, frame = self.cap.read()
-            if not ret or frame is None:
-                if not in_read_failure:
-                    self.data.log_report('cam_read_dropouts',
+        last_read_start = None
+        try:
+            while not self.abort_flag:
+                operation = self._begin_operation(1)
+                readtime = operation[1]  # preserve the existing frame-time contract
+                ret, frame = self.cap.read()
+                self._finish_operation(operation, read_ok=int(bool(ret)),
+                                       frame_present=int(frame is not None))
+                if last_read_start is not None:
+                    interval_ms = (operation[2] - last_read_start) * 1000
+                    with self.data.lock:
+                        for counters in (self._timing_window, self._timing_totals):
+                            counters['read_start_interval_ms_max'] = max(
+                                counters['read_start_interval_ms_max'], interval_ms)
+                last_read_start = operation[2]
+                if not ret or frame is None:
+                    if not in_read_failure:
+                        self.data.log_report('cam_read_dropouts',
+                                             unix_time=readtime,
+                                             frame_num=self.idx)
+                        in_read_failure = True
+                else:
+                    in_read_failure = False
+                    operation = self._begin_operation(2)
+                    if len(frame.shape) == 3:
+                        frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    if frame.shape[1] != self.width or frame.shape[0] != self.height:
+                        frame = cv2.resize(frame, (self.width, self.height))
+                    self._finish_operation(operation)
+
+                    operation = self._begin_operation(3)
+                    self.out.write(frame)
+                    self._finish_operation(operation)
+                    self.data.log_report('cam_frame_times',
                                          unix_time=readtime,
                                          frame_num=self.idx)
-                    in_read_failure = True
+                    self.idx += 1
+                self._timing_summary()
                 time.sleep(self.check_cooldown_ms / 1000)
-                continue
-            in_read_failure = False
-
-            if len(frame.shape) == 3:
-                frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            if frame.shape[1] != self.width or frame.shape[0] != self.height:
-                frame = cv2.resize(frame, (self.width, self.height))
-
-            self.out.write(frame)
-            self.data.log_report('cam_frame_times',
-                                 unix_time=readtime,
-                                 frame_num=self.idx)
-            self.idx += 1
-            time.sleep(self.check_cooldown_ms / 1000)
+        except BaseException as error:
+            import traceback
+            with self.data.lock:
+                self._worker_state = 'exception'
+                self._worker_error = dict(
+                    unix_time=time.time(), frame_num=self.idx,
+                    operation_code=self._active_operation[0]
+                    if self._active_operation else 0,
+                    type=type(error).__name__, message=str(error),
+                    traceback=traceback.format_exc())
+            self._diagnostic_event(5)
+            raise  # retain the original thread-exception behavior
+        finally:
+            with self.data.lock:
+                if self._worker_state != 'exception':
+                    self._worker_state = 'stopped'
+            self._timing_summary(force=True)
+            self._diagnostic_event(4)
 
     def stop(self):
         self.abort_flag = True
         if self.thread is not None:
+            self._diagnostic_event(2)
             self.thread.join(timeout=2)
+            if self.thread.is_alive():
+                self._diagnostic_event(3)
         if self.out is not None:
             self.out.release()
         if self.cap is not None:
@@ -518,10 +675,32 @@ class CameraInterface_Arducam(AbstractInterface):
         pass
 
     def dump(self):
+        from copy import deepcopy
+        with self.data.lock:
+            operation = self._active_operation
+            diagnostics = dict(
+                capture=deepcopy(self._capture_metadata),
+                worker_state=self._worker_state,
+                worker_alive=self._diagnostic_worker.is_alive()
+                if self._diagnostic_worker is not None else False,
+                worker_error=deepcopy(self._worker_error),
+                totals=self._timing_totals.copy(),
+                slow_operation_ms=self._SLOW_OPERATION_MS,
+                summary_interval_s=self._SUMMARY_INTERVAL_S,
+                operation_codes=self._OPERATION_CODES.copy(),
+                event_codes=self._EVENT_CODES.copy(),
+                frame_timestamp_reference='read_start_unix',
+                active_operation=dict(
+                    operation_code=operation[0], unix_time=operation[1],
+                    frame_num=operation[3],
+                    elapsed_ms=(time.perf_counter() - operation[2]) * 1000)
+                if operation else None)
         return {'DIMENSIONS' : (self.width, self.height),
                 'FRAMES_CAPTURED' : self.idx,
                 'tempfiletarget' : self.tempfiletarget,
-                'playback_framerate' : self.fps}
+                'playback_framerate' : self.fps,
+                'CAMERA_INDEX': self.camera_index,
+                'DIAGNOSTICS': diagnostics}
 
 
 if __name__ == '__main__':
