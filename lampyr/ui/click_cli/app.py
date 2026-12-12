@@ -583,10 +583,13 @@ def run(lampyr : Lampyr, behavior, **kwargs):
         return
     lampyr.run(behavior, **kwargs)
 
-def _start_touch_mouse_bridge():
-    """Invisible fullscreen Win32 overlay that converts WM_TOUCH/WM_POINTER touch
-    events to mouse clicks via SendInput.  Windows Terminal suppresses touch-to-mouse
-    promotion for its own window, so Textual never sees taps without this shim."""
+def _start_touch_mouse_bridge(*, bounds=None):
+    """Convert touch to mouse clicks over bounds=(left, top, width, height).
+
+    Default to the virtual desktop for `go`; live mode supplies only the TUI
+    monitor. Return a stop callback so live mode can remove its overlay on exit.
+    Windows Terminal suppresses native touch-to-mouse promotion.
+    """
     import ctypes
     import ctypes.wintypes
     import threading
@@ -595,6 +598,31 @@ def _start_touch_mouse_bridge():
     user32   = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
 
+    # Explicit pointer-sized signatures are required on 64-bit Windows.
+    user32.CreateWindowExW.argtypes = [
+        ctypes.c_ulong, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_ulong,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    user32.CreateWindowExW.restype = ctypes.c_void_p
+    kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+    kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+    for name in ('GetWindowLongW', 'SetWindowLongW', 'SetLayeredWindowAttributes',
+                 'RegisterTouchWindow', 'ShowWindow', 'UpdateWindow',
+                 'DestroyWindow', 'PostMessageW'):
+        # Assign the complete signatures below; never truncate an HWND to int.
+        getattr(user32, name).restype = ctypes.c_int
+    user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    user32.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
+    user32.SetLayeredWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                                                  ctypes.c_ubyte, ctypes.c_ulong]
+    user32.RegisterTouchWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    user32.UpdateWindow.argtypes = [ctypes.c_void_p]
+    user32.DestroyWindow.argtypes = [ctypes.c_void_p]
+    user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                   ctypes.c_size_t, ctypes.c_ssize_t]
+    user32.UnregisterClassW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p]
     user32.DefWindowProcW.restype  = ctypes.c_ssize_t   # LRESULT (pointer-sized)
     user32.DefWindowProcW.argtypes = [
         ctypes.c_void_p,  # HWND
@@ -637,6 +665,9 @@ def _start_touch_mouse_bridge():
     sh = user32.GetSystemMetrics(79) or user32.GetSystemMetrics(1)
     sx = user32.GetSystemMetrics(76)
     sy = user32.GetSystemMetrics(77)
+    # Injection coordinates still cover the whole virtual desktop. Only the
+    # overlay's hit-test area is restricted to the TUI monitor.
+    ox, oy, ow, oh = bounds if bounds is not None else (sx, sy, sw, sh)
 
     class TOUCHINPUT(ctypes.Structure):
         _fields_ = [
@@ -662,6 +693,9 @@ def _start_touch_mouse_bridge():
 
     overlay = [None]   # mutable hwnd ref shared with closures
     injecting = [False]
+    ready = threading.Event()
+    stopping = threading.Event()
+    errors = []
 
     def inject(x, y, flags):
         """Inject a mouse event at screen coords (x, y), briefly making the overlay
@@ -708,7 +742,7 @@ def _start_touch_mouse_bridge():
                 ctypes.c_short((lp >> 16) & 0xFFFF).value)
 
     WNDPROC = ctypes.WINFUNCTYPE(
-        ctypes.c_long, ctypes.c_void_p, ctypes.c_uint,
+        ctypes.c_ssize_t, ctypes.c_void_p, ctypes.c_uint,
         ctypes.c_size_t, ctypes.c_size_t,
     )
 
@@ -772,10 +806,14 @@ def _start_touch_mouse_bridge():
             return 0
         return user32.DefWindowProcW(hwnd, msg, wp, lp)
 
-    cb = WNDPROC(wndproc)
-    _start_touch_mouse_bridge._cb_ref = cb  # prevent GC
+    cb = WNDPROC(wndproc)  # retained by the message-loop thread's closure
 
-    def run():
+    def run_window():
+        if bounds is not None:
+            user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+            user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+            user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+
         class WNDCLASSW(ctypes.Structure):
             _fields_ = [
                 ('style', ctypes.c_uint), ('lpfnWndProc', WNDPROC),
@@ -790,38 +828,71 @@ def _start_touch_mouse_bridge():
         wc.lpfnWndProc   = cb
         wc.hInstance     = hmod
         wc.lpszClassName = 'LampyrTouchBridge'
-        user32.RegisterClassW(ctypes.byref(wc))
+        if not user32.RegisterClassW(ctypes.byref(wc)):
+            raise RuntimeError('Cannot register the touchscreen overlay window')
 
-        hwnd = user32.CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            'LampyrTouchBridge', None, WS_POPUP,
-            sx, sy, sw, sh, None, None, hmod, None,
-        )
-        if not hwnd:
-            return
+        hwnd = None
+        try:
+            hwnd = user32.CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                'LampyrTouchBridge', None, WS_POPUP,
+                ox, oy, ow, oh, None, None, hmod, None,
+            )
+            if not hwnd:
+                raise RuntimeError('Cannot create the touchscreen overlay window')
+            overlay[0] = hwnd
+            # Alpha=1 (not 0): alpha=0 excludes the window from hit-testing.
+            if not user32.SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA):
+                raise RuntimeError('Cannot configure the touchscreen overlay')
+            if not user32.RegisterTouchWindow(hwnd, 0x00000002):  # TWF_WANTPALM
+                raise RuntimeError('Cannot register touchscreen input')
+            if stopping.is_set():
+                return
+            user32.ShowWindow(hwnd, 4)   # SW_SHOWNOACTIVATE
+            user32.UpdateWindow(hwnd)
+            ready.set()
+            msg = ctypes.wintypes.MSG()
+            while not stopping.is_set():
+                result = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if result == -1:
+                    raise RuntimeError('Touchscreen overlay message loop failed')
+                if result == 0:
+                    break
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            overlay[0] = None
+            if hwnd:
+                user32.DestroyWindow(hwnd)
+            user32.UnregisterClassW('LampyrTouchBridge', hmod)
 
-        overlay[0] = hwnd
-        # Alpha=1 (not 0): alpha=0 causes Windows to exclude the window from
-        # hit-testing entirely, so it never receives touch events.
-        user32.SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA)
-        user32.RegisterTouchWindow(hwnd, 0x00000002)  # TWF_WANTPALM
-        user32.ShowWindow(hwnd, 4)   # SW_SHOWNOACTIVATE
-        user32.UpdateWindow(hwnd)
+    def run():
+        try:
+            run_window()
+        except Exception as error:
+            errors.append(error)
+        finally:
+            ready.set()
 
-        class MSG(ctypes.Structure):
-            _fields_ = [
-                ('hwnd', ctypes.c_void_p), ('message', ctypes.c_uint),
-                ('wParam', ctypes.c_size_t), ('lParam', ctypes.c_size_t),
-                ('time', ctypes.c_ulong), ('pt', ctypes.wintypes.POINT),
-            ]
+    thread = threading.Thread(target=run, name='lampyr-touch-overlay', daemon=True)
 
-        msg = MSG()
-        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
-            user32.TranslateMessage(ctypes.byref(msg))
-            user32.DispatchMessageW(ctypes.byref(msg))
+    def stop():
+        stopping.set()
+        hwnd = overlay[0]
+        if hwnd:
+            user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE; destroy on owner thread
+        thread.join(timeout=2)
+        if thread.is_alive():
+            raise RuntimeError('Touchscreen overlay did not shut down')
 
-    threading.Thread(target=run, daemon=True).start()
-    time.sleep(0.15)  # allow the overlay window to finish initialising
+    thread.start()
+    if not ready.wait(timeout=5):
+        stop()
+        raise RuntimeError('Touchscreen overlay did not initialize')
+    if errors:
+        stop()
+        raise RuntimeError(f'Touchscreen overlay failed: {errors[0]}') from errors[0]
+    return stop
 
 
 @cli.command()

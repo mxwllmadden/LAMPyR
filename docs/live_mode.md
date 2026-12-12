@@ -18,8 +18,16 @@ main-thread signal handlers and is not supported by this arrangement.
 There are **no subprocesses, capture workers, video IPC, fake mouse sessions, or
 task-video forwarding**. It uses a single rig manager, enables Arduino triggering
 before camera startup, and opens capture directly on the main thread.
-The launcher is windowed and does not install the fullscreen touch overlay; use
-mouse/keyboard for this version of the TUI.
+With two monitors, the touch-to-mouse overlay covers **only the TUI monitor**,
+and the OpenCV preview opens **fullscreen on the other monitor**. Launch from a
+focused Windows Terminal already on the intended TUI monitor: the launcher uses
+that foreground window, not Windows Terminal's hidden console handle. Placement
+is fixed at launch; restart after moving the terminal or changing the displays.
+The launcher does not toggle the terminal's fullscreen state; use F11 if desired.
+With more than two monitors, preview prefers the primary display if it is not the
+TUI display, otherwise the first other display in desktop-coordinate order.
+With only one monitor, preview stays windowed and no touch overlay is installed;
+use mouse/keyboard in that fallback mode. The live overlay is removed on exit.
 
 ## Behavior
 
@@ -36,7 +44,8 @@ mouse/keyboard for this version of the TUI.
   not display task-camera frames.** Tasks retain their normal recording code.
 - Returning to the menu resumes preview with a fresh rig instance.
 - Exiting the TUI stops preview and closes its window. Closing only the native
-  preview window recreates it; it must not terminate a running task. Use the TUI's
+  preview window recreates it on the same monitor, fullscreen in dual-monitor
+  mode; it must not terminate a running task. Use the TUI's
   **QUIT** control. During a task, use **ABORT** and return to the menu first.
 
 Calibration confirmation does not use hardware, so preview can run while that

@@ -168,8 +168,11 @@ lampyr live --camera-index 0 --backend dshow
 `--camera-index` selects the camera (default `0`). `--backend` accepts `msmf`
 (the Windows default), `dshow`, or `auto`; try `dshow` if MSMF fails to open the camera.
 No capture subprocesses are used; camera/window calls remain on the main thread.
-The existing TUI runs on a Windows UI thread. No fullscreen touch overlay is
-installed. Use TUI **QUIT** to close both interfaces; finish/abort tasks first.
+The existing TUI runs on a Windows UI thread. With two monitors, a touch overlay
+covers only the launch terminal's monitor; preview is fullscreen on the other.
+Launch from a focused terminal on the intended TUI monitor; placement is fixed at
+startup. With one monitor, preview stays windowed without the touch overlay.
+Use TUI **QUIT** to close both interfaces; finish/abort tasks first.
 See [live-mode lifecycle and limitations](live_mode.md).
 
 ### `lampyr run BEHAVIOR`

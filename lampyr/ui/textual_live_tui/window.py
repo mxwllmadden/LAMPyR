@@ -8,10 +8,12 @@ import numpy as np
 class LiveWindow:
     TITLE = "LAMPyR live outputs - use TUI QUIT to close"
 
-    def __init__(self):
+    def __init__(self, *, monitor_bounds=None, restore_focus=lambda: None):
         self.cv2 = None
         self._canvas = None
         self._open = False
+        self._monitor_bounds = monitor_bounds
+        self._restore_focus = restore_focus
 
     def open(self):
         try:
@@ -22,7 +24,22 @@ class LiveWindow:
         cv2.namedWindow(self.TITLE, cv2.WINDOW_NORMAL)
         self._open = True
         self.show({}, "Starting live mode", paused=True)
+        self._place_window()
         self.pump()
+
+    def _place_window(self):
+        if self._monitor_bounds is not None:
+            cv2 = self.cv2
+            x, y, width, height = self._monitor_bounds
+            # First realize a normal window entirely on the selected monitor;
+            # otherwise Qt/HighGUI may fullscreen it on the primary display.
+            cv2.moveWindow(self.TITLE, x + width // 10, y + height // 10)
+            cv2.resizeWindow(self.TITLE, width * 8 // 10, height * 8 // 10)
+            cv2.waitKey(1)
+            cv2.setWindowProperty(self.TITLE, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+            cv2.waitKey(1)
+        # Creating/recreating HighGUI windows can take focus away from the TUI.
+        self._restore_focus()
 
     def show(self, values, status, *, paused):
         cv2 = self.cv2
@@ -73,6 +90,7 @@ class LiveWindow:
             self.cv2.namedWindow(self.TITLE, self.cv2.WINDOW_NORMAL)
             if self._canvas is not None:
                 self.cv2.imshow(self.TITLE, self._canvas)
+            self._place_window()
 
     def close(self):
         if self._open:

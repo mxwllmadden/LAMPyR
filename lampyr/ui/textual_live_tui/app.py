@@ -14,6 +14,7 @@ from textual.message import Message
 from lampyr.ui.textual_tui.app import LampyrApp, RunScreen, CalibrationScreen
 from lampyr.ui.textual_live_tui.runtime import LiveRuntime
 from lampyr.ui.textual_live_tui.window import LiveWindow
+from lampyr.ui.textual_live_tui.displays import find_live_displays
 
 
 class LiveLampyrApp(LampyrApp):
@@ -70,8 +71,11 @@ def run_live(*, camera_index=0, backend="msmf"):
     if threading.current_thread() is not threading.main_thread():
         raise RuntimeError("Launch lampyr live from the main thread")
 
+    # Capture Windows Terminal's monitor before OpenCV steals foreground focus.
+    displays = find_live_displays()
     app = LiveLampyrApp()
-    window = LiveWindow()
+    window = LiveWindow(monitor_bounds=displays.preview_bounds,
+                        restore_focus=displays.focus_tui)
     runtime = LiveRuntime(
         app.lampyr.rigmanager, window, camera_index=camera_index, backend=backend,
         report=lambda text: app.post_message(app.LiveNotice(text)),
@@ -91,8 +95,13 @@ def run_live(*, camera_index=0, backend="msmf"):
     ui = threading.Thread(target=run_tui, name="lampyr-live-tui", daemon=True)
     original_error = None
     cleanup_errors = []
+    stop_touch_bridge = None
     try:
         window.open()  # GUI validation before any hardware is connected
+        if displays.preview_bounds is not None:
+            # Reuse go's touch conversion, but never cover the preview monitor.
+            from lampyr.ui.click_cli.app import _start_touch_mouse_bridge
+            stop_touch_bridge = _start_touch_mouse_bridge(bounds=displays.tui_bounds)
         ui.start()
         display_available = True
         while not finished.is_set():
@@ -131,6 +140,11 @@ def run_live(*, camera_index=0, backend="msmf"):
             window.close()
         except Exception as error:
             cleanup_errors.append(str(error))
+        if stop_touch_bridge is not None:
+            try:
+                stop_touch_bridge()
+            except Exception as error:
+                cleanup_errors.append(str(error))
     if original_error is not None:
         if cleanup_errors:
             raise RuntimeError(f"{original_error}; cleanup errors: {'; '.join(cleanup_errors)}") from original_error
