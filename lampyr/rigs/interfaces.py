@@ -561,11 +561,13 @@ class CameraInterface_Arducam(AbstractInterface):
         import os
         os.environ["OPENCV_LOG_LEVEL"] = "ERROR"
         import cv2
+        if self.abort_flag or self.thread is not None or self.cap is not None or self.out is not None:
+            raise RuntimeError(f'Camera {self.camera_index} is already used or awaiting cleanup')
         self.cap = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
         if not self.cap.isOpened():
             self.cap.release()
             self.cap = None
-            raise RuntimeError("Could not open Camera.")
+            raise RuntimeError(f'Could not open camera {self.camera_index} using DirectShow')
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
         self._capture_diagnostics(cv2)
@@ -662,17 +664,25 @@ class CameraInterface_Arducam(AbstractInterface):
             self.thread.join(timeout=2)
             if self.thread.is_alive():
                 self._diagnostic_event(3)
-        if self.out is not None:
-            self.out.release()
-        if self.cap is not None:
-            self.cap.release()
+                raise RuntimeError(
+                    f'Camera {self.camera_index} worker has not stopped; '
+                    'capture/writer retained, another recording must not start')
+        # Release only after confirmed worker exit. Keep any failed resource
+        # reference for diagnosis/retry, and attempt capture release even if
+        # writer finalization raises.
+        try:
+            if self.out is not None:
+                self.out.release()
+                self.out = None
+        finally:
+            if self.cap is not None:
+                self.cap.release()
+                self.cap = None
         self.thread = None
-        self.out = None
-        self.cap = None
         self.ready.clear()
 
     def disconnect(self):
-        pass
+        self.stop()
 
     def dump(self):
         from copy import deepcopy

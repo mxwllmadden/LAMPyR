@@ -93,8 +93,10 @@ Each camera's `rigproperties` entry retains its existing fields and adds
 Reports and JSON diagnostics are saved through the normal session persistence
 path. They are not a separately flushed crash log; forcibly killing the process
 can lose unsaved diagnostics. Native crashes cannot be caught as Python thread
-exceptions. Stop/release behavior is unchanged: the timeout event reports a
-problem, but does not fix or guarantee cancellation of a blocked native call.
+exceptions. If the worker is still alive after the two-second join timeout,
+shutdown raises without releasing its capture/writer or dropping the worker
+reference. Failed manager cleanup blocks another connection. This does not
+cancel a blocked native call.
 
 ## Interpreting a slowdown
 
