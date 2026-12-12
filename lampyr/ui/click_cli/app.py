@@ -898,7 +898,7 @@ def _start_touch_mouse_bridge(*, bounds=None):
 @cli.command()
 @click.option('--camera-index', type=click.IntRange(min=0), default=0, show_default=True)
 @click.option('--backend', type=click.Choice(['auto', 'msmf', 'dshow']),
-              default='msmf' if sys.platform == 'win32' else 'auto', show_default=True)
+              default='dshow' if sys.platform == 'win32' else 'auto', show_default=True)
 def live(camera_index, backend):
     """Windows TUI with an automatic live-output window, paused during tasks."""
     from lampyr.ui.textual_live_tui.app import run_live

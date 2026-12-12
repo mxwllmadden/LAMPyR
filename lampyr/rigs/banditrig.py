@@ -16,7 +16,10 @@ from collections import defaultdict
 import time
 import numpy as np
 from lampyr.rigs.abstract import AbstractHardwareRig, Component
-from lampyr.rigs.interfaces import SerialInterface_ArduinoTRV, CameraInterface_Arducam
+from lampyr.rigs.interfaces import (
+    SerialInterface_ArduinoTRV,
+    CameraInterface_Arducam,
+)
 from lampyr.rigs.live import CameraLiveOutput
 
 

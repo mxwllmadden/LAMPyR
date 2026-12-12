@@ -125,11 +125,18 @@ class LiveRuntime:
                     self._latest[name] = (now, value)
             visible = {name: value for name, (when, value) in self._latest.items()
                        if now - when < 2}
+            waiting = [name for name in values if name not in visible]
             paused = bool(values) and not visible
             if paused:
                 self.status = "PREVIEW PAUSED - waiting for frames; still polling"
             elif values:
                 self.status = "LIVE MODE - PREVIEW ONLY (not recording)"
+                if waiting:
+                    self.status += "; waiting: " + ", ".join(map(str, waiting))
+                # Keep tiles in registration order when a camera stops sending
+                # frames, rather than hiding it and rearranging the other feeds.
+                visible = {name: visible.get(name, "Waiting for frames (still polling)")
+                           for name in values}
             else:
                 self.status = "LIVE MODE - no enabled outputs registered for this rig"
             self.window.show(visible, self.status, paused=paused)

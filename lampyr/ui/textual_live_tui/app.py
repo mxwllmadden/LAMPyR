@@ -63,7 +63,7 @@ class LiveLampyrApp(LampyrApp):
         self.notify(event.text, severity="error", timeout=20)
 
 
-def run_live(*, camera_index=0, backend="msmf"):
+def run_live(*, camera_index=0, backend="dshow"):
     # WindowsDriver supports a UI-thread event loop. LinuxDriver installs signal
     # handlers and cannot run in a worker thread; do not silently pretend it can.
     if sys.platform != "win32":

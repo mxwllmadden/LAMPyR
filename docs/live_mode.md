@@ -8,8 +8,9 @@ lampyr live
 lampyr live --camera-index 0 --backend dshow
 ```
 
-Windows defaults to camera 0 / MSMF. Use `--camera-index` for another device and
-try `--backend dshow` or `--backend auto` if needed. GUI-enabled OpenCV is required.
+Windows defaults to camera 0 / DirectShow (`dshow`). Use `--camera-index` for
+another device and try `--backend msmf` or `--backend auto` if needed.
+GUI-enabled OpenCV is required.
 This launcher currently
 supports **Windows only**: OpenCV capture/window operations run on the main thread,
 and Textual's Windows driver runs on a UI thread. The Linux Textual driver installs
@@ -117,8 +118,14 @@ preview keeps polling with capture and triggers active, regardless of how long
 frames are absent. Once all displayed values are stale (two seconds), the window
 clears and shows **PREVIEW PAUSED - waiting for frames; still polling**. New frames
 resume the display automatically. If only one output stalls, other fresh outputs
-remain visible. Task/calibration handoff still stops preview and releases hardware
-as usual, even when frames are absent.
+remain visible and its labeled tile shows **Waiting for frames (still polling)**
+instead of disappearing/rearranging the layout. Task/calibration handoff still
+stops preview and releases hardware as usual, even when frames are absent.
+
+During preview capture operations, native OpenCV warnings are suppressed so they
+do not overwrite the TUI. Native errors and Python exceptions remain enabled;
+the original OpenCV log level is restored after each operation, including when
+it raises. Ordinary task recording logging is unchanged.
 
 An actual preview source exception (rather than an empty read) stops preview and
 reports the failure in the TUI/window. If cleanup succeeded, tasks can still run
@@ -132,7 +139,12 @@ A task waiting more than 30 seconds for preview to release the rig fails safely
 instead of opening another capture/serial connection.
 
 Native OpenCV camera opening and frame reads are synchronous
-and may block inside a faulty driver. Neither the window nor Python can promise
-a hard camera-driver timeout. Task startup remains blocked until preview actually
+and may block inside a faulty driver. In particular, MSMF can wait about ten
+seconds for a missing frame; one stalled camera delays the other preview feeds
+because all are read on the main thread. DirectShow is now the Windows default
+and avoids the stale/repeated delivery seen with MSMF on the Arducam OV9281 rigs,
+but it can block too; suppressing warnings alone does not cure the delay. Try
+`lampyr live --backend msmf` after safely quitting the current instance if
+directshow misbehaves. Neither the window nor Python can promise a hard camera-driver timeout. Task startup remains blocked until preview actually
 releases the hardware. Do not use these Python-thread tests as a substitute for
 checking the combined TUI/window on the physical rig.

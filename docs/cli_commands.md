@@ -165,8 +165,9 @@ lampyr live
 lampyr live --camera-index 0 --backend dshow
 ```
 
-`--camera-index` selects the camera (default `0`). `--backend` accepts `msmf`
-(the Windows default), `dshow`, or `auto`; try `dshow` if MSMF fails to open the camera.
+`--camera-index` selects the camera (default `0`). `--backend` accepts `dshow`
+(the Windows default), `msmf`, or `auto`; try `msmf` if DirectShow fails to open
+the camera.
 No capture subprocesses are used; camera/window calls remain on the main thread.
 The existing TUI runs on a Windows UI thread. With two monitors, a touch overlay
 covers only the launch terminal's monitor; preview is fullscreen on the other.

@@ -247,7 +247,13 @@ class SerialInterface_ArduinoTRV(AbstractInterface):
                 'BAUD': self.ser.baudrate,
                 'BYTESIZE': self.ser.bytesize}
 
-class CameraInterface_Arducam(AbstractInterface):
+class CameraInterface_ArducamMSMF(AbstractInterface):
+    """Legacy MSMF recorder using RMS duplicate filtering.
+
+    Kept for rigs that still rely on it. The DirectShow replacement is
+    :class:`CameraInterface_Arducam`.
+    """
+
     def setup(self, 
               camera_index = 0,
               tempfiletarget = None,
@@ -369,6 +375,148 @@ class CameraInterface_Arducam(AbstractInterface):
     def disconnect(self):
         pass
     
+    def dump(self):
+        return {'DIMENSIONS' : (self.width, self.height),
+                'FRAMES_CAPTURED' : self.idx,
+                'tempfiletarget' : self.tempfiletarget,
+                'playback_framerate' : self.fps}
+
+
+class CameraInterface_Arducam(AbstractInterface):
+    """DirectShow camera recorder without image-duplicate filtering.
+
+    This is a standalone interface that reproduces the MSMF recorder's
+    configuration, reports, metadata, and lifecycle contracts without
+    inheriting from :class:`CameraInterface_ArducamMSMF`. It differs in two
+    ways:
+
+    * Capture opens through OpenCV DirectShow (``cv2.CAP_DSHOW``).
+    * Every successfully read frame is written. There is no current/previous
+      frame comparison and no RMS duplicate filtering, so ``threshold_RMS`` is
+      accepted for constructor compatibility but unused.
+
+    Each run of consecutive failed reads is reported once as
+    ``cam_read_dropouts`` (``unix_time``, ``frame_num``), where ``frame_num``
+    is the index of the next frame that would have been written. The report is
+    only created when a dropout happens, and logging only at the start of a run
+    keeps a stalled device from flooding the session file at the retry rate.
+    """
+
+    def setup(self,
+              camera_index = 0,
+              tempfiletarget = None,
+              playback_framerate = 20,
+              check_cooldown_ms = 4,
+              height = 480,
+              width = 640,
+              data_type = 'face_cam',
+              threshold_RMS = 0.001
+              ):
+        #settings
+        self.camera_index = camera_index
+        if tempfiletarget is None:
+            from lampyr.primatives import uniqueid
+            import tempfile
+            import os
+            temp_dir = tempfile.gettempdir()
+            uniqueid = uniqueid('ArducamVideo', data_type)
+            self.tempfiletarget = os.path.join(temp_dir, f"{uniqueid}.avi")
+        else:
+            self.tempfiletarget = tempfiletarget
+        self.fps = playback_framerate
+        self.height = height
+        self.width = width
+        self.data_type = data_type
+        self.threshold_RMS = threshold_RMS  # accepted, unused: no filtering
+
+        self.data = InterfaceData(report_values = ['unix_time','frame_num'],
+                                  report_types = ['cam_frame_times'])
+
+        # Threading/Runtime
+        self.abort_flag = False
+        self.thread = None
+        self.idx = 0
+        self.check_cooldown_ms = check_cooldown_ms
+        self.ready = threading.Event()
+
+        # set during startup
+        self.cap = None
+        self.out = None
+
+    def start(self):
+        import os
+        os.environ["OPENCV_LOG_LEVEL"] = "ERROR"
+        import cv2
+        self.cap = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
+        if not self.cap.isOpened():
+            self.cap.release()
+            self.cap = None
+            raise RuntimeError("Could not open Camera.")
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+
+        fourcc = cv2.VideoWriter_fourcc(*"XVID")
+        self.out = cv2.VideoWriter(self.tempfiletarget,
+                                   fourcc, self.fps,
+                                   (self.width, self.height),
+                                   isColor=False)
+        if not self.out.isOpened():
+            self.cap.release()
+            self.cap = None
+            self.out.release()
+            self.out = None
+            raise RuntimeError("Could not open VideoWriter.")
+
+        self.register_extendeddatafile(self.tempfiletarget,
+                                       self.data_type)
+        self.thread = threading.Thread(target=self._listen, daemon=True)
+        self.thread.start()
+
+    def _listen(self):
+        import cv2
+        self.ready.set()
+        in_read_failure = False
+        while not self.abort_flag:
+            readtime = time.time()
+            ret, frame = self.cap.read()
+            if not ret or frame is None:
+                if not in_read_failure:
+                    self.data.log_report('cam_read_dropouts',
+                                         unix_time=readtime,
+                                         frame_num=self.idx)
+                    in_read_failure = True
+                time.sleep(self.check_cooldown_ms / 1000)
+                continue
+            in_read_failure = False
+
+            if len(frame.shape) == 3:
+                frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            if frame.shape[1] != self.width or frame.shape[0] != self.height:
+                frame = cv2.resize(frame, (self.width, self.height))
+
+            self.out.write(frame)
+            self.data.log_report('cam_frame_times',
+                                 unix_time=readtime,
+                                 frame_num=self.idx)
+            self.idx += 1
+            time.sleep(self.check_cooldown_ms / 1000)
+
+    def stop(self):
+        self.abort_flag = True
+        if self.thread is not None:
+            self.thread.join(timeout=2)
+        if self.out is not None:
+            self.out.release()
+        if self.cap is not None:
+            self.cap.release()
+        self.thread = None
+        self.out = None
+        self.cap = None
+        self.ready.clear()
+
+    def disconnect(self):
+        pass
+
     def dump(self):
         return {'DIMENSIONS' : (self.width, self.height),
                 'FRAMES_CAPTURED' : self.idx,
