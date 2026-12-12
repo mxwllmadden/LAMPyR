@@ -19,6 +19,7 @@ Top-level commands:
 - `lampyr reset`
 - `lampyr developer`
 - `lampyr go`
+- `lampyr live [--camera-index INDEX] [--backend msmf|dshow|auto]`
 - `lampyr run BEHAVIOR [SESSION OPTIONS]`
 - `lampyr rig ...`
 - `lampyr mouse ...`
@@ -150,6 +151,26 @@ Options:
 - `--notouchoverlay`: disables the Windows touchscreen-to-mouse overlay bridge.
 
 On Windows, `go` toggles the terminal fullscreen with F11, disables Quick Edit mode, enables mouse input, and starts a transparent touch bridge unless disabled.
+
+### `lampyr live`
+
+Windows-only, opt-in live mode alongside the existing TUI. Automatically connects
+the idle rig and displays its enabled live outputs in a separate OpenCV window.
+Before tasks/automation/calibration start, it stops/disconnects the preview rig
+and paints a cleared **PREVIEW PAUSED** state. It does not display task video.
+Returning to the menu resumes preview.
+
+```bat
+lampyr live
+lampyr live --camera-index 0 --backend dshow
+```
+
+`--camera-index` selects the camera (default `0`). `--backend` accepts `msmf`
+(the Windows default), `dshow`, or `auto`; try `dshow` if MSMF fails to open the camera.
+No capture subprocesses are used; camera/window calls remain on the main thread.
+The existing TUI runs on a Windows UI thread. No fullscreen touch overlay is
+installed. Use TUI **QUIT** to close both interfaces; finish/abort tasks first.
+See [live-mode lifecycle and limitations](live_mode.md).
 
 ### `lampyr run BEHAVIOR`
 

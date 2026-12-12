@@ -369,6 +369,7 @@ class CalibrationScreen(Screen):
 
     def _run_calibration(self) -> None:
         try:
+            getattr(self.app, 'before_rig_use', lambda: None)()
             self.app.lampyr.rigmanager.calibrate()
             self.post_message(CalibrationScreen.CalibrationDone())
         except Exception as e:
@@ -699,6 +700,7 @@ class RunScreen(Screen):
         self._segment_params = segment_params or {}
         self._thread: threading.Thread | None = None
         self._animal_timer: threading.Timer | None = None
+        self._hardware_access_granted = False
 
     def compose(self) -> ComposeResult:
         yield RichLog(id="run-output", markup=True, highlight=True, wrap=True)
@@ -735,6 +737,8 @@ class RunScreen(Screen):
 
         error = False
         try:
+            getattr(self.app, 'before_rig_use', lambda: None)()
+            self._hardware_access_granted = True
             self._prepare_rig()
             out(f"Loading mouse {self._mouseid}...")
             self._load_mouse()
@@ -773,10 +777,14 @@ class RunScreen(Screen):
     @on(RunDone)
     def on_done(self, event: RunDone) -> None:
         """Session finished — clean up and flip button to RETURN rather than auto-popping."""
-        try:
-            self.app.lampyr.close()
-        except Exception:
-            pass
+        if getattr(self, '_hardware_access_granted', True):
+            try:
+                self.app.lampyr.close()
+            except Exception:
+                pass
+        else:
+            # A cancelled/failed idle-rig handoff never started a behavioral run.
+            self.app.lampyr._user_aborted = False
         btn = self.query_one("#action-btn", Button)
         if event.error:
             btn.label = "◀  RETURN  (session ended with error)"
@@ -786,9 +794,10 @@ class RunScreen(Screen):
             btn.label = "◀  RETURN TO MAIN"
             btn.variant = "success"
             self.add_class("run-done-success")
-        self._animal_timer = threading.Timer(1800, self._animal_left_alert)
-        self._animal_timer.daemon = True
-        self._animal_timer.start()
+        if getattr(self, '_hardware_access_granted', True):
+            self._animal_timer = threading.Timer(1800, self._animal_left_alert)
+            self._animal_timer.daemon = True
+            self._animal_timer.start()
         btn.disabled = False
 
     def _animal_left_alert(self) -> None:
@@ -1011,6 +1020,14 @@ class LampyrApp(App):
         )
         super().__init__()
 
+    def before_rig_use(self) -> None:
+        """Worker-thread handoff hook; the normal TUI has no preview to stop."""
+        pass
+
+    def can_replace_idle_rig(self) -> bool:
+        """Extensions may own an idle connection which the worker hook releases."""
+        return False
+
     def set_output(self, func: Callable) -> None:
         """Update _output_func on Lampyr and all sub-managers at once.
 
@@ -1062,7 +1079,8 @@ class LampyrApp(App):
                 isinstance(screen, (RunScreen, CalibrationScreen, CalibrationConfirmScreen))
                 for screen in self.screen_stack):
             return False
-        if self.lampyr.rigmanager.connected:
+        if (self.lampyr.rigmanager.connected
+                and not getattr(self, 'can_replace_idle_rig', lambda: False)()):
             self.notify(
                 'Cannot start automation while a rig is connected.',
                 severity='error', timeout=10)

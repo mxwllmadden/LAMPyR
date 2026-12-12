@@ -1,0 +1,120 @@
+# `lampyr live`: idle rig preview alongside the TUI
+
+`lampyr go` retains its normal workflows. This opt-in launcher adds an
+automatically opened live-output window alongside that TUI:
+
+```bat
+lampyr live
+lampyr live --camera-index 0 --backend dshow
+```
+
+Windows defaults to camera 0 / MSMF. Use `--camera-index` for another device and
+try `--backend dshow` or `--backend auto` if needed. GUI-enabled OpenCV is required.
+This launcher currently
+supports **Windows only**: OpenCV capture/window operations run on the main thread,
+and Textual's Windows driver runs on a UI thread. The Linux Textual driver installs
+main-thread signal handlers and is not supported by this arrangement.
+
+There are **no subprocesses, capture workers, video IPC, fake mouse sessions, or
+task-video forwarding**. It uses a single rig manager, enables Arduino triggering
+before camera startup, and opens capture directly on the main thread.
+The launcher is windowed and does not install the fullscreen touch overlay; use
+mouse/keyboard for this version of the TUI.
+
+## Behavior
+
+- The existing main menu is unchanged; there is no preview button.
+- While idle, the configured rig connects and enters live mode. BanditRig enables
+  the Arduino trigger **before** opening its non-recording camera output.
+- The window displays each enabled output in a labeled tile. Currently BanditRig
+  provides a camera image; other rig outputs can supply images or text/numbers.
+- Before a manual task, automation, or calibration can use hardware, its worker
+  requests a handoff. The main thread stops live outputs, disables triggering,
+  stops/disconnects the preview rig, clears the window, and paints **PREVIEW
+  PAUSED - NO LIVE IMAGES**. Only then is the worker allowed to connect its rig.
+- The window stays paused/cleared for the whole run/calibration screen. **It does
+  not display task-camera frames.** Tasks retain their normal recording code.
+- Returning to the menu resumes preview with a fresh rig instance.
+- Exiting the TUI stops preview and closes its window. Closing only the native
+  preview window recreates it; it must not terminate a running task. Use the TUI's
+  **QUIT** control. During a task, use **ABORT** and return to the menu first.
+
+Calibration confirmation does not use hardware, so preview can run while that
+confirmation waits. Calibration freshness is still required for normal tasks,
+not for camera preview. Normal TUI heartbeat and automation schedules remain
+active; the preview's idle connection can be safely handed off to automation.
+
+## Dream Team / RunningArousalRig
+
+The configured Dream Team plugin exposes three labeled camera previews:
+`camera_0`, `camera_1`, and `camera_2`. Run `lampyr live` with that rig selected;
+the default device indices are **0, 1, 2**. `--camera-index` is the first of three
+consecutive indices for this rig (for example, `--camera-index 1` uses 1, 2, 3).
+`--backend` applies to all three preview devices.
+
+The rig is constructed normally in both modes. Live connections call
+`start_live()` instead of `start()`: only the serial monitor, shared Arduino
+trigger, and three non-recording camera outputs are started. The task's recording
+camera interfaces and audio interface remain dormant. The shared trigger is
+enabled before opening preview cameras and disabled before releasing them.
+Normal task connections still start the original recording/audio interfaces.
+Preview device overrides do not change task recording device indices.
+
+## Rig API
+
+Every rig has a separate `live_outputs` registry, inactive during ordinary rig
+startup and excluded from session dumps:
+
+```python
+self.register_live_output("camera", CameraLiveOutput())
+```
+
+An output supplies:
+
+- `enabled`: optional boolean, defaults to true; sampled on live-mode entry.
+- `start()`: acquire any preview-only resources.
+- `read()`: return an image array, text/number, or `None` for no fresh value.
+- `stop()`: release resources; should be idempotent and support partial startup.
+
+Startup paths are mutually exclusive:
+
+```python
+manager.connect()                    # construct rig, then rig.start()
+manager.connect(live=True, **options) # construct rig, then rig.start_live(**options)
+```
+
+There is no separate construction-mode flag, and normal `start()` is never called
+first for live connections. A rig's `start_live()` starts only its required live
+hardware, then calls the base implementation to recruit enabled outputs. Both
+BanditRig and RunningArousalRig start their serial monitor and enable the Arduino
+camera trigger before opening preview capture. Do not call normal `start()` before
+`start_live()` on a recording rig.
+
+`rig.read_live()` reads recruited outputs; `rig.stop_live()` closes them. No camera
+writer or behavioral Session is created. Normal tasks do not recruit live outputs
+automatically.
+
+The generic registry is intentionally separate from recording interfaces and
+components. Registering an output must not open a device; for example BanditRig's
+camera output remains dormant in `lampyr go` and ordinary tasks.
+Rig subclasses overriding normal stop/disconnect lifecycle methods should also
+release their live resources; the live runtime explicitly attempts all three
+cleanup stages even after an earlier stage fails.
+
+## Failures and limitations
+
+A preview source error stops preview and reports the failure in the TUI/window.
+If cleanup succeeded, tasks can still run without preview. Restart `lampyr live`
+to retry preview. A display failure alone disables the optional window rather
+than intentionally terminating a behavioral task.
+
+A hardware cleanup failure blocks handoff. The run screen must not call
+`Lampyr.close()` or save a session when it never acquired hardware access.
+A task waiting more than 30 seconds for preview to release the rig fails safely
+instead of opening another capture/serial connection.
+
+Native OpenCV camera opening and frame reads are synchronous
+and may block inside a faulty driver. Neither the window nor Python can promise
+a hard camera-driver timeout. Task startup remains blocked until preview actually
+releases the hardware. Do not use these Python-thread tests as a substitute for
+checking the combined TUI/window on the physical rig.

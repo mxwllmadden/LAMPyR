@@ -17,6 +17,7 @@ import time
 import numpy as np
 from lampyr.rigs.abstract import AbstractHardwareRig, Component
 from lampyr.rigs.interfaces import SerialInterface_ArduinoTRV, CameraInterface_Arducam
+from lampyr.rigs.live import CameraLiveOutput
 
 
 class Wheel(Component):
@@ -225,6 +226,7 @@ class BanditRig(AbstractHardwareRig):
         handedness = self.config_value('handedness', 1)
         self.register_component('wheellock', WheelLock(serialinterface, handedness = handedness))
         self.register_component('laser', LaserControl(serialinterface))
+        self.register_live_output('camera', CameraLiveOutput())
         
         
 
@@ -234,7 +236,50 @@ class BanditRig(AbstractHardwareRig):
         calib = self.config_value('sipper_calib') or {}
         self.reward.setsize(calib.get('size', 10000))
 
+    def set_camera_trigger(self, enabled):
+        """Enable/disable Arduino camera pulses without starting video recording."""
+        self.interfaces['HudaHub'].send_command('o' if enabled else 'k')
+
+    def start_live(self, **options):
+        if self.live_mode:
+            raise RuntimeError('Rig is already in live mode')
+        if 'Arducam' in self.interfaces:
+            raise RuntimeError('Cannot start live mode on a recording rig; use a fresh rig')
+        camera = self.live_outputs.get('camera')
+        if isinstance(camera, CameraLiveOutput):
+            camera.camera_index = options.get('camera_index', camera.camera_index)
+            camera.backend = options.get('backend', camera.backend)
+            camera.output = options.get('output', lambda message: None)
+        try:
+            self.interfaces['HudaHub'].start()  # live startup replaces normal start()
+            if camera is not None and getattr(camera, 'enabled', True):
+                self._live_trigger_attempted = True
+                self.set_camera_trigger(True)  # hardware pulses must precede capture.open()
+            super().start_live(**options)
+        except BaseException:
+            self.stop_live()
+            raise
+
+    def stop_live(self):
+        errors = []
+        if getattr(self, '_live_trigger_attempted', False):
+            try:
+                self.set_camera_trigger(False)
+            except Exception as error:
+                errors.append(str(error))
+            else:
+                self._live_trigger_attempted = False
+        try:
+            super().stop_live()
+        except Exception as error:
+            errors.append(str(error))
+        if errors:
+            self.live_mode = True  # do not advertise a safe handoff after failed cleanup
+            raise RuntimeError('Live mode cleanup failed: ' + '; '.join(errors))
+
     def initialize_mousecam(self):
+        if getattr(self, 'live_mode', False):
+            raise RuntimeError('Stop live mode before starting task recording')
         try:
             apdir = self.config._APP_DATA_DIR
         except:

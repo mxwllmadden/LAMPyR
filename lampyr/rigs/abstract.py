@@ -32,6 +32,9 @@ class AbstractHardwareRig(ABC):
         self.interfaces = {}
         self.components = {}
         self.services = {}
+        self.live_outputs = {}
+        self.live_mode = False
+        self._active_live_outputs = []
         self.config = config or {} # this is expected to be the lampyr config object
         self.setup(*args, **kwargs)
     
@@ -95,6 +98,52 @@ class AbstractHardwareRig(ABC):
         setattr(self, name, service_obj)
         self.services[name] = service_obj
 
+    def register_live_output(self, name, output):
+        """Register an optional image/text source, excluded from session dumps.
+
+        Outputs provide start(), read(), stop() and an optional enabled flag.
+        Registering a source acquires no resources; start_live() recruits it.
+        """
+        if self.live_mode:
+            raise RuntimeError('Cannot register live outputs while live mode is active')
+        if name in self.live_outputs:
+            raise ValueError(f'Live output {name!r} is already registered')
+        self.live_outputs[name] = output
+
+    def start_live(self, **options):
+        """Live startup entry point, used instead of start().
+
+        Subclasses start only their required live hardware before calling this
+        output lifecycle. Never call ordinary start() first for recording rigs.
+        """
+        if self.live_mode:
+            raise RuntimeError('Rig is already in live mode')
+        self.live_mode = True
+        try:
+            for name, output in self.live_outputs.items():
+                if getattr(output, 'enabled', True):
+                    self._active_live_outputs.append(name)  # include partial startup in cleanup
+                    output.start()
+        except BaseException:
+            self.stop_live()
+            raise
+
+    def read_live(self):
+        """Read all recruited outputs on the viewer thread. None means no fresh value."""
+        return {name: self.live_outputs[name].read() for name in self._active_live_outputs}
+
+    def stop_live(self):
+        errors = []
+        for name in reversed(self._active_live_outputs):
+            try:
+                self.live_outputs[name].stop()
+            except Exception as error:
+                errors.append(f'{name}: {error}')
+        if errors:
+            raise RuntimeError('Live output cleanup failed: ' + '; '.join(errors))
+        self._active_live_outputs.clear()
+        self.live_mode = False
+
     def start(self):
         for service in self.services.values():
             service.start()
@@ -102,19 +151,25 @@ class AbstractHardwareRig(ABC):
             interface.start()
     
     def stop(self):
-        for component in self.components.values():
-            component.stop()
-        for service in self.services.values():
-            service.stop()
-        time.sleep(2)
-        for interface in self.interfaces.values():
-            interface.stop()
+        try:
+            self.stop_live()
+        finally:
+            for component in self.components.values():
+                component.stop()
+            for service in self.services.values():
+                service.stop()
+            time.sleep(2)
+            for interface in self.interfaces.values():
+                interface.stop()
     
     def disconnect(self):
-        for service in self.services.values():
-            service.disconnect()
-        for interface in self.interfaces.values():
-            interface.disconnect()
+        try:
+            self.stop_live()
+        finally:
+            for service in self.services.values():
+                service.disconnect()
+            for interface in self.interfaces.values():
+                interface.disconnect()
     
     def dump(self):
         accumulated_json_data = {}

@@ -1,5 +1,9 @@
 # LAMPyR GUI workflow
 
+The opt-in Windows `lampyr live` launcher adds an automatic idle-rig preview
+window and clears it during tasks; see [live mode](live_mode.md). The normal
+`lampyr go` workflow below remains independent.
+
 LAMPyR's GUI is a Textual terminal user interface launched by:
 
 ```bat

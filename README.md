@@ -6,6 +6,7 @@ LAMPyR is a Python framework for running and managing behavioral experiment rigs
 
 - Click-based `lampyr` command-line interface
 - Textual TUI launcher (`lampyr go`)
+- Opt-in Windows live-output window alongside the TUI (`lampyr live`)
 - Rig configuration and calibration helpers
 - Mouse creation, retirement, paradigm assignment, and run history
 - Session and mouse data persistence using JSON/HDF5-backed utilities
@@ -17,6 +18,7 @@ LAMPyR is a Python framework for running and managing behavioral experiment rigs
 
 - [CLI command reference](docs/cli_commands.md)
 - [GUI workflow](docs/gui_workflow.md)
+- [Live rig mode](docs/live_mode.md)
 - [Application architecture and segment inheritance](docs/app_architecture_and_segments.md)
 - [Training management](docs/training_management.md)
 - [Roadmap](docs/roadmap.md)
@@ -136,6 +138,15 @@ Launch the terminal UI:
 ```bat
 lampyr go
 ```
+
+Start the Windows TUI with automatic idle-rig preview (cleared during tasks):
+
+```bat
+lampyr live
+lampyr live --backend dshow
+```
+
+Requires GUI-enabled OpenCV. See [live mode](docs/live_mode.md) for camera/backend options.
 
 List available behaviors:
 

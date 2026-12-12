@@ -21,6 +21,10 @@ from lampyr import actions
 @click.group()
 @click.pass_context
 def cli(ctx):
+    if ctx.invoked_subcommand == 'live':
+        if config.Config().get('lampyr.configured') is False:
+            raise click.UsageError('Lampyr is not configured. Run "lampyr configure"')
+        return  # live constructs one TUI app; its runtime owns preview cleanup
     ctx.obj = Lampyr()
     if (ctx.obj.config.get('lampyr.configured') is False
         and ctx.invoked_subcommand not in ('configure', 'open-config')):
@@ -818,6 +822,21 @@ def _start_touch_mouse_bridge():
 
     threading.Thread(target=run, daemon=True).start()
     time.sleep(0.15)  # allow the overlay window to finish initialising
+
+
+@cli.command()
+@click.option('--camera-index', type=click.IntRange(min=0), default=0, show_default=True)
+@click.option('--backend', type=click.Choice(['auto', 'msmf', 'dshow']),
+              default='msmf' if sys.platform == 'win32' else 'auto', show_default=True)
+def live(camera_index, backend):
+    """Windows TUI with an automatic live-output window, paused during tasks."""
+    from lampyr.ui.textual_live_tui.app import run_live
+    try:
+        run_live(camera_index=camera_index, backend=backend)
+    except KeyboardInterrupt:
+        click.echo('Live mode stopped.')
+    except Exception as error:
+        raise click.ClickException(f'Live mode failed: {error}') from error
 
 
 @cli.command()

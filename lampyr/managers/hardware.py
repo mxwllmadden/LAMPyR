@@ -32,18 +32,25 @@ class RigManager(AbstractManager):
         self.rig = None
         self.connected = False
 
-    def connect(self):
+    def connect(self, *, live=False, **live_options):
         """
         Connect to the configured rig.
 
-        Instantiates the rig class and starts it. Calibration and any other
-        rig-specific setup are the rig's responsibility.
+        Constructs the same rig in either case. Normal connections call
+        ``rig.start()``; live connections call ``rig.start_live(**live_options)``
+        instead, never starting task recording interfaces first.
         """
+        if live_options and not live:
+            raise TypeError('Live options require connect(live=True)')
         self._output_func('Loading rig config')
         self._output_func('Connecting to rig...')
-        self.rig = self.rig_cls(config = self.config)
-        self._output_func('Starting rig...')
-        self.rig.start()
+        self.rig = self.rig_cls(config=self.config)
+        if live:
+            self._output_func('Starting rig in live mode...')
+            self.rig.start_live(**live_options)
+        else:
+            self._output_func('Starting rig...')
+            self.rig.start()
         self.connected = True
 
     def disconnect(self):
