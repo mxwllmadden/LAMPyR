@@ -6,7 +6,8 @@ logging them instead of writing them to the AVI. This does not change the
 `lampyr go` launcher, live preview, the legacy MSMF interface, triggering,
 capture settings, retry cooldown, or the XVID writer. It does not compare images.
 A sustained outage does trigger the bounded, capture-only reconnect described
-under `cam_reconnect_events`; nothing else reopens a camera.
+under `cam_reconnect_events`. The separate non-recording live output has its own
+unlimited reconnect policy; see [live mode](live_mode.md#failures-and-limitations).
 
 All durations use a monotonic performance clock. Unix timestamps provide
 alignment with Arduino reports and other cameras; they are host timestamps,

@@ -113,14 +113,39 @@ cleanup stages even after an earlier stage fails.
 
 ## Failures and limitations
 
-Empty camera reads do **not** disable preview or release the rig. While idle,
-preview keeps polling with capture and triggers active, regardless of how long
-frames are absent. Once all displayed values are stale (two seconds), the window
-clears and shows **PREVIEW PAUSED - waiting for frames; still polling**. New frames
-resume the display automatically. If only one output stalls, other fresh outputs
-remain visible and its labeled tile shows **Waiting for frames (still polling)**
-instead of disappearing/rearranging the layout. Task/calibration handoff still
-stops preview and releases hardware as usual, even when frames are absent.
+An isolated empty camera read does **not** disable preview or release the rig.
+`CameraLiveOutput` also rejects otherwise successful reads lasting **998 ms or
+longer**, so timeout-like returns do not refresh the display, FPS, or outage
+timer. This is a heuristic, not proof of a fresh sensor exposure.
+
+After at least one accepted frame, **3 seconds without an accepted frame** starts
+capture-only recovery on the same viewer thread:
+
+- Release capture, allow **1 second** to settle, then reopen the same index and
+  configured backend, restoring the preview's 640 x 480 settings.
+- Retry **without an attempt limit** until recovery or preview stops. After each
+  reopen (successful or not), allow a fresh 3-second frame window; wait an
+  additional **5 seconds** before each subsequent release/reopen. Only an
+  accepted frame resets the attempt counter; an open handle alone is not recovery.
+- Report attempts, reopen errors, and recovery through the preview status
+  callback. There is no retry-exhaustion error. Cleanup failures and other source
+  exceptions still use the preview-error handling below. Preview creates no
+  session diagnostic reports.
+
+Settle/backoff waits span preview ticks rather than sleeping on the UI thread,
+so other outputs can still update. `stop()` cancels pending retries, including
+when no capture exists during settling. No trigger commands, recording
+interfaces, or rig lifecycle are changed. A camera that never supplies its first
+accepted frame continues polling without reconnecting. Reopening an index after
+USB re-enumeration does not guarantee the same physical camera.
+
+Once all displayed values are stale (two seconds), the window clears and shows
+**PREVIEW PAUSED - waiting for frames; still polling**. Accepted frames resume the
+display automatically. If only one output stalls, other fresh outputs remain
+visible and its labeled tile shows **Waiting for frames (still polling)** instead
+of disappearing/rearranging the layout. These existing labels also cover
+reconnect waits. Task/calibration handoff still stops preview and releases
+hardware as usual, even when frames are absent.
 
 During preview capture operations, native OpenCV warnings are suppressed so they
 do not overwrite the TUI. Native errors and Python exceptions remain enabled;
