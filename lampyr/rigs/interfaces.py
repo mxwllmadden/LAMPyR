@@ -387,7 +387,7 @@ class CameraInterface_Arducam(AbstractInterface):
 
     This is a standalone interface that reproduces the MSMF recorder's
     configuration, reports, metadata, and lifecycle contracts without
-    inheriting from :class:`CameraInterface_ArducamMSMF`. It differs in two
+    inheriting from :class:`CameraInterface_ArducamMSMF`. It differs in three
     ways:
 
     * Capture opens through OpenCV DirectShow (``cv2.CAP_DSHOW``).
@@ -395,6 +395,13 @@ class CameraInterface_Arducam(AbstractInterface):
       than 998 ms. Slower reads are rejected and logged, without comparing
       current/previous images or applying RMS duplicate filtering.
       ``threshold_RMS`` is accepted for constructor compatibility but unused.
+    * Sustained outages are answered by a bounded, capture-only reconnect on
+      the recording worker: release, settle, reopen the same DirectShow index.
+      The AVI writer, frame index, and reports survive it; no frame is invented
+      for the outage. Reopening is not recovery - the budget is only returned by
+      an accepted frame - and an exhausted budget raises on the worker so
+      shutdown still finalizes the existing recording. Reopening an index after
+      re-enumeration does not guarantee the same physical device.
 
     Each run of consecutive failed reads is reported once as
     ``cam_read_dropouts`` (``unix_time``, ``frame_num``), where ``frame_num``
@@ -411,10 +418,17 @@ class CameraInterface_Arducam(AbstractInterface):
     _SLOW_OPERATION_MS = 100.0
     _READ_REJECT_CUTOFF_MS = 998.0
     _SUMMARY_INTERVAL_S = 10.0
+    _RECONNECT_STALL_S = 3.0
+    _RECONNECT_MAX_ATTEMPTS = 3
+    _RECONNECT_BACKOFF_S = 5.0
+    _RECONNECT_SETTLE_S = 1.0
     _OPERATION_CODES = {1: 'read', 2: 'process', 3: 'write'}
     _EVENT_CODES = {1: 'worker_started', 2: 'stop_requested',
                     3: 'stop_join_timeout', 4: 'worker_exited',
                     5: 'worker_exception'}
+    _RECONNECT_EVENT_CODES = {1: 'outage_detected', 2: 'capture_reopened',
+                              3: 'reopen_failed', 4: 'recovered',
+                              5: 'attempts_exhausted'}
 
     def setup(self,
               camera_index = 0,
@@ -463,6 +477,12 @@ class CameraInterface_Arducam(AbstractInterface):
         self._worker_error = None
         self._timing_totals = self._new_timing_counters()
         self._timing_window = self._new_timing_counters()
+
+        # Reconnect state; reset per run by the recording worker.
+        self._last_accepted_at = None
+        self._outage_since = None
+        self._reconnect_attempts = 0
+        self._capture_metadata_after_reconnect = None
 
     @staticmethod
     def _new_timing_counters():
@@ -542,24 +562,112 @@ class CameraInterface_Arducam(AbstractInterface):
     def _capture_diagnostics(self, cv2):
         # Read-only, best effort: unsupported driver properties must not prevent
         # acquisition. These are backend-reported settings, not exposure proofs.
-        self._capture_metadata = {'opencv_version': getattr(cv2, '__version__', None),
-                                  'opencv_file': getattr(cv2, '__file__', None)}
+        metadata = {'opencv_version': getattr(cv2, '__version__', None),
+                    'opencv_file': getattr(cv2, '__file__', None)}
         try:
-            self._capture_metadata['backend'] = self.cap.getBackendName()
+            metadata['backend'] = self.cap.getBackendName()
         except Exception:
             pass
         for name in ('FOURCC', 'FPS', 'FRAME_WIDTH', 'FRAME_HEIGHT',
                      'FORMAT', 'CONVERT_RGB', 'EXPOSURE', 'AUTO_EXPOSURE'):
             try:
                 value = float(self.cap.get(getattr(cv2, 'CAP_PROP_' + name)))
-                self._capture_metadata[name] = value if np.isfinite(value) else None
+                metadata[name] = value if np.isfinite(value) else None
             except Exception:
-                self._capture_metadata[name] = None
-        fourcc = self._capture_metadata.get('FOURCC')
+                metadata[name] = None
+        fourcc = metadata.get('FOURCC')
         if fourcc is not None and fourcc > 0:
             code = int(fourcc)
             text = ''.join(chr((code >> (8 * i)) & 0xff) for i in range(4))
-            self._capture_metadata['fourcc_text'] = text if text.isprintable() else None
+            metadata['fourcc_text'] = text if text.isprintable() else None
+        return metadata
+
+    def _interruptible_sleep(self, seconds, slice_s=0.05):
+        """Sleep in small slices so stop() never waits out a settle/backoff."""
+        deadline = time.perf_counter() + seconds
+        while not self.abort_flag:
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                return True
+            time.sleep(min(slice_s, remaining))
+        return False
+
+    def _reopen_capture(self):
+        """Release and reopen this DirectShow index. Recording worker only.
+
+        Returns None on success, otherwise a description of the failure.
+        Opening is not recovery: the caller still requires an accepted frame
+        before the attempt budget is returned.
+        """
+        import cv2
+        with self.data.lock:
+            if self._worker_state != 'exception':
+                self._worker_state = 'reconnecting'
+        opened = None
+        try:
+            if self.cap is not None:
+                self.cap.release()
+                self.cap = None
+            # Let the driver drop the device before reopening. A reopen of the
+            # same index is not guaranteed to reach the same physical camera.
+            if not self._interruptible_sleep(self._RECONNECT_SETTLE_S):
+                return 'aborted by shutdown'
+            opened = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
+            if not opened.isOpened():
+                raise RuntimeError(
+                    f'could not reopen camera {self.camera_index} using '
+                    'DirectShow')
+            opened.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+            opened.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+            self.cap = opened
+            self._capture_metadata_after_reconnect = self._capture_diagnostics(cv2)
+            with self.data.lock:
+                self._worker_state = 'running'
+            return None
+        except Exception as error:
+            if opened is not None:
+                opened.release()
+            self.cap = None
+            return f'{type(error).__name__}: {error}'
+
+    def _attempt_reconnect(self):
+        """Make at most one bounded reconnect attempt, then re-arm the window.
+
+        Called only from the recording worker, the sole reader of ``cap``. The
+        writer, frame index, and frame reports are left untouched, so the
+        outage produces no fabricated frames.
+        """
+        if self._outage_since is None:
+            self._outage_since = self._last_accepted_at
+        self._reconnect_attempts += 1
+        outage_ms = (time.perf_counter() - self._outage_since) * 1000
+        self._log_diagnostic('cam_reconnect_events', unix_time=time.time(),
+                             frame_num=self.idx, event_code=1,
+                             attempt=self._reconnect_attempts,
+                             duration_ms=0.0, outage_ms=outage_ms, error='')
+        if self._reconnect_attempts > self._RECONNECT_MAX_ATTEMPTS:
+            self._log_diagnostic('cam_reconnect_events', unix_time=time.time(),
+                                 frame_num=self.idx, event_code=5,
+                                 attempt=self._reconnect_attempts,
+                                 duration_ms=0.0, outage_ms=outage_ms,
+                                 error='reconnect attempts exhausted')
+            raise RuntimeError(
+                f'Camera {self.camera_index} accepted no frame for '
+                f'{outage_ms / 1000:.1f} s and {self._RECONNECT_MAX_ATTEMPTS} '
+                'DirectShow reconnects did not restore capture')
+        if self._reconnect_attempts > 1 and not self._interruptible_sleep(
+                self._RECONNECT_BACKOFF_S):
+            return
+        started = time.perf_counter()
+        error = self._reopen_capture()
+        self._log_diagnostic(
+            'cam_reconnect_events', unix_time=time.time(), frame_num=self.idx,
+            event_code=3 if error else 2, attempt=self._reconnect_attempts,
+            duration_ms=(time.perf_counter() - started) * 1000,
+            outage_ms=outage_ms, error=error or '')
+        # Re-arm the probe window; the attempt budget is only returned by an
+        # accepted frame, in the main loop.
+        self._last_accepted_at = time.perf_counter()
 
     def start(self):
         import os
@@ -574,7 +682,7 @@ class CameraInterface_Arducam(AbstractInterface):
             raise RuntimeError(f'Could not open camera {self.camera_index} using DirectShow')
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-        self._capture_diagnostics(cv2)
+        self._capture_metadata = self._capture_diagnostics(cv2)
 
         fourcc = cv2.VideoWriter_fourcc(*"XVID")
         self.out = cv2.VideoWriter(self.tempfiletarget,
@@ -604,8 +712,24 @@ class CameraInterface_Arducam(AbstractInterface):
         self._diagnostic_event(1)
         in_read_failure = False
         last_read_start = None
+        self._last_accepted_at = time.perf_counter()
+        self._outage_since = None
+        self._reconnect_attempts = 0
         try:
             while not self.abort_flag:
+                if (self.idx > 0 and time.perf_counter() - self._last_accepted_at
+                        >= self._RECONNECT_STALL_S):
+                    # Only reached between reads, so no read is in flight when
+                    # the capture is released and reopened.
+                    self._attempt_reconnect()
+                    if self.abort_flag:
+                        break
+                if self.cap is None:
+                    # Outage with no capture (a failed reopen): wait for the next
+                    # probe window instead of reading from a capture that does
+                    # not exist.
+                    time.sleep(self.check_cooldown_ms / 1000)
+                    continue
                 operation = self._begin_operation(1)
                 readtime = operation[1]  # preserve the existing frame-time contract
                 ret, frame = self.cap.read()
@@ -641,6 +765,17 @@ class CameraInterface_Arducam(AbstractInterface):
                         read_ok=int(bool(ret)), frame_present=int(frame is not None))
                 else:
                     in_read_failure = False
+                    self._last_accepted_at = time.perf_counter()
+                    if self._outage_since is not None:
+                        self._log_diagnostic(
+                            'cam_reconnect_events', unix_time=readtime,
+                            frame_num=self.idx, event_code=4,
+                            attempt=self._reconnect_attempts, duration_ms=0.0,
+                            outage_ms=(self._last_accepted_at
+                                       - self._outage_since) * 1000,
+                            error='')
+                        self._outage_since = None
+                        self._reconnect_attempts = 0
                     operation = self._begin_operation(2)
                     if len(frame.shape) == 3:
                         frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -719,6 +854,16 @@ class CameraInterface_Arducam(AbstractInterface):
                 summary_interval_s=self._SUMMARY_INTERVAL_S,
                 operation_codes=self._OPERATION_CODES.copy(),
                 event_codes=self._EVENT_CODES.copy(),
+                reconnect_attempts=self._reconnect_attempts,
+                reconnect_outage_ms=(time.perf_counter() - self._outage_since)
+                * 1000 if self._outage_since is not None else 0.0,
+                reconnect_stall_s=self._RECONNECT_STALL_S,
+                reconnect_max_attempts=self._RECONNECT_MAX_ATTEMPTS,
+                reconnect_backoff_s=self._RECONNECT_BACKOFF_S,
+                reconnect_settle_s=self._RECONNECT_SETTLE_S,
+                reconnect_event_codes=self._RECONNECT_EVENT_CODES.copy(),
+                capture_after_reconnect=deepcopy(
+                    self._capture_metadata_after_reconnect),
                 frame_timestamp_reference='read_start_unix',
                 active_operation=dict(
                     operation_code=operation[0], unix_time=operation[1],

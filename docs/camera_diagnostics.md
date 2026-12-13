@@ -4,8 +4,9 @@
 It rejects successfully returned frames when `read()` took **998 ms or longer**,
 logging them instead of writing them to the AVI. This does not change the
 `lampyr go` launcher, live preview, the legacy MSMF interface, triggering,
-capture settings, retry cooldown, or the XVID writer. It does not compare images
-or automatically reopen a camera.
+capture settings, retry cooldown, or the XVID writer. It does not compare images.
+A sustained outage does trigger the bounded, capture-only reconnect described
+under `cam_reconnect_events`; nothing else reopens a camera.
 
 All durations use a monotonic performance clock. Unix timestamps provide
 alignment with Arduino reports and other cameras; they are host timestamps,
@@ -94,6 +95,45 @@ Exception details and traceback are stored in JSON, not string HDF5 arrays.
 Existing `cam_read_dropouts` still records only the onset of a failed-read run.
 Fast repeated failures are counted in summaries rather than logged individually.
 
+### `cam_reconnect_events`
+
+One row per recovery step when a camera delivers no acceptable frame for **3
+seconds or longer**. Both raw read failures and `>= 998 ms` rejections leave the
+outage timer running, so timeouts that return look like timeouts here. Recovery
+is capture-only and runs on the recording worker, only between reads:
+
+- Release the capture, wait 1 s, reopen the **same** `CAP_DSHOW` index, reapply
+  the configured width/height. The AVI writer, frame index, recorded reports,
+  and cooldown are untouched. **No frame is invented for the outage**; the video
+  skips the missing time.
+- At most **3 attempts**, each after a fresh 3 s window, with a 5 s wait before
+  attempts 2 and 3. Reopening is not recovery: only an accepted (non-rejected)
+  frame returns the attempt budget. A blocked `read()` may still be in flight
+  when the window expires, so the first attempt follows it rather than
+  interrupting it.
+- An exhausted budget raises on the worker, which surfaces as `worker_error`
+  and `cam_worker_events` code 5. Normal `stop()` shutdown still releases the
+  capture and finalizes the existing AVI.
+
+Columns: `unix_time`, `frame_num`, `event_code`, `attempt`, `duration_ms`,
+`outage_ms`, `error`, plus the common `camera_index`.
+
+| Event code | Meaning |
+|---|---|
+| 1 | Outage detected; an attempt follows |
+| 2 | Capture reopened, `duration_ms` = release + settle + open |
+| 3 | Reopen failed; `error` holds the exception text |
+| 4 | Recovered: an accepted frame ended the outage, `outage_ms` = total |
+| 5 | Attempts exhausted; the worker raises |
+
+`outage_ms` is measured from the last accepted frame, so it accumulates across
+attempts; `duration_ms` is zero on codes 1, 4, and 5 (placeholder, not a
+measurement). Detection requires at least one accepted frame in the run, so a
+camera that never delivers a first frame is not retried. The settle and backoff
+waits are interruptible, so `stop()` does not sit through them, but a `read()`
+that never returns remains uncancellable. Reopening an index after device
+re-enumeration does not guarantee the same physical camera.
+
 ## Session JSON
 
 Each camera's `rigproperties` entry retains its existing fields and adds
@@ -107,7 +147,16 @@ Each camera's `rigproperties` entry retains its existing fields and adds
   measured delivery FPS.
 - `totals`: cumulative counters/maxima using the summary field names.
 - `worker_state`, `worker_alive`, `worker_error`: state and any exception,
-  including type, message, operation code, and traceback.
+  including type, message, operation code, and traceback. `worker_state` is
+  `running` during a recoverable outage's reopen, and `reconnecting` while a
+  reopen is in progress.
+- Reconnect fields: `reconnect_attempts`, `reconnect_outage_ms` (zero when no
+  outage is in progress), the `reconnect_*` thresholds, and
+  `reconnect_event_codes`.
+- `capture_after_reconnect`: the same best-effort capture properties for the
+  reopened handle, or `null` if no reconnect has happened. `capture` keeps the
+  original open, so a reopen that negotiates a different format is visible by
+  comparing the two.
 - `active_operation`: operation start, frame index, and elapsed time if a call
   remains unresolved at dump time. It is also retained on an exceptional exit;
   check `worker_alive` before interpreting it as a currently executing call.
@@ -132,6 +181,14 @@ cancel a blocked native call.
   scheduling and work between operations.
 - Worker exception/exit: inspect its traceback instead of assuming a device
   stopped producing frames.
+- Reconnect rows: a recovered outage (`2` then `4`) means the device answered a
+  fresh capture handle, which points at driver/USB recovery rather than the
+  recording code. Exhausted attempts (`5`) mean a reopen cannot clear the fault -
+  check cabling, power, and whether the camera needs a hardware reset. Missing
+  reconnect rows during a stall mean detection never fired: check the `idx > 0`
+  and 3 s window thresholds in JSON. Three seconds is roughly sixty expected
+  frames at 20 Hz, and three consecutive `>= 998 ms` rejections also reach it, so
+  a few slow reads in a row can still trigger a reconnect.
 
 These diagnostics locate where progress stops; they do not establish the root
 cause of a hardware or driver fault by themselves.
