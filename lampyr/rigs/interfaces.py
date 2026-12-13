@@ -391,9 +391,10 @@ class CameraInterface_Arducam(AbstractInterface):
     ways:
 
     * Capture opens through OpenCV DirectShow (``cv2.CAP_DSHOW``).
-    * Every successfully read frame is written. There is no current/previous
-      frame comparison and no RMS duplicate filtering, so ``threshold_RMS`` is
-      accepted for constructor compatibility but unused.
+    * Successfully returned frames are written only when the read took less
+      than 998 ms. Slower reads are rejected and logged, without comparing
+      current/previous images or applying RMS duplicate filtering.
+      ``threshold_RMS`` is accepted for constructor compatibility but unused.
 
     Each run of consecutive failed reads is reported once as
     ``cam_read_dropouts`` (``unix_time``, ``frame_num``), where ``frame_num``
@@ -408,6 +409,7 @@ class CameraInterface_Arducam(AbstractInterface):
     """
 
     _SLOW_OPERATION_MS = 100.0
+    _READ_REJECT_CUTOFF_MS = 998.0
     _SUMMARY_INTERVAL_S = 10.0
     _OPERATION_CODES = {1: 'read', 2: 'process', 3: 'write'}
     _EVENT_CODES = {1: 'worker_started', 2: 'stop_requested',
@@ -465,7 +467,8 @@ class CameraInterface_Arducam(AbstractInterface):
     @staticmethod
     def _new_timing_counters():
         return dict(read_attempts=0, read_successes=0, read_failures=0,
-                    frames_written=0, read_ms_total=0.0, read_ms_max=0.0,
+                    read_rejections=0, frames_written=0,
+                    read_ms_total=0.0, read_ms_max=0.0,
                     process_ms_total=0.0, process_ms_max=0.0,
                     write_ms_total=0.0, write_ms_max=0.0,
                     read_start_interval_ms_max=0.0)
@@ -520,6 +523,7 @@ class CameraInterface_Arducam(AbstractInterface):
                 completed_unix_time=completed, frame_num=operation[3],
                 operation_code=operation[0], duration_ms=elapsed_ms,
                 read_ok=read_ok, frame_present=frame_present)
+        return elapsed_ms, completed
 
     def _timing_summary(self, *, force=False):
         now = time.perf_counter()
@@ -605,8 +609,9 @@ class CameraInterface_Arducam(AbstractInterface):
                 operation = self._begin_operation(1)
                 readtime = operation[1]  # preserve the existing frame-time contract
                 ret, frame = self.cap.read()
-                self._finish_operation(operation, read_ok=int(bool(ret)),
-                                       frame_present=int(frame is not None))
+                read_ms, read_completed = self._finish_operation(
+                    operation, read_ok=int(bool(ret)),
+                    frame_present=int(frame is not None))
                 if last_read_start is not None:
                     interval_ms = (operation[2] - last_read_start) * 1000
                     with self.data.lock:
@@ -620,6 +625,20 @@ class CameraInterface_Arducam(AbstractInterface):
                                              unix_time=readtime,
                                              frame_num=self.idx)
                         in_read_failure = True
+                elif read_ms >= self._READ_REJECT_CUTOFF_MS:
+                    # A successful return flag is not a freshness guarantee.
+                    # Reject timeout-like reads before conversion/writing, but
+                    # retain raw success/failure counts and log the rejection.
+                    in_read_failure = False
+                    with self.data.lock:
+                        for counters in (self._timing_window, self._timing_totals):
+                            counters['read_rejections'] += 1
+                    self._log_diagnostic(
+                        'cam_rejected_reads', unix_time=readtime,
+                        completed_unix_time=read_completed, frame_num=self.idx,
+                        duration_ms=read_ms,
+                        cutoff_ms=self._READ_REJECT_CUTOFF_MS,
+                        read_ok=int(bool(ret)), frame_present=int(frame is not None))
                 else:
                     in_read_failure = False
                     operation = self._begin_operation(2)
@@ -696,6 +715,7 @@ class CameraInterface_Arducam(AbstractInterface):
                 worker_error=deepcopy(self._worker_error),
                 totals=self._timing_totals.copy(),
                 slow_operation_ms=self._SLOW_OPERATION_MS,
+                read_reject_cutoff_ms=self._READ_REJECT_CUTOFF_MS,
                 summary_interval_s=self._SUMMARY_INTERVAL_S,
                 operation_codes=self._OPERATION_CODES.copy(),
                 event_codes=self._EVENT_CODES.copy(),

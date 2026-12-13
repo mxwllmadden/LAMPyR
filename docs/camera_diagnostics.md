@@ -1,9 +1,11 @@
 # DirectShow recording diagnostics
 
 `CameraInterface_Arducam` records diagnostic reports alongside video frame times.
-This does not change `lampyr go`, live preview, the legacy MSMF interface,
-triggering, capture settings, recording cadence, or the XVID writer. It does not
-compare images, discard frames, or automatically reopen a camera.
+It rejects successfully returned frames when `read()` took **998 ms or longer**,
+logging them instead of writing them to the AVI. This does not change the
+`lampyr go` launcher, live preview, the legacy MSMF interface, triggering,
+capture settings, retry cooldown, or the XVID writer. It does not compare images
+or automatically reopen a camera.
 
 All durations use a monotonic performance clock. Unix timestamps provide
 alignment with Arduino reports and other cameras; they are host timestamps,
@@ -34,13 +36,32 @@ A successful-looking read that blocks for a second is logged here, even if no
 `cam_read_dropouts` entry is produced. A call that never returns cannot emit a
 completed-operation row; inspect worker state / active operation in JSON too.
 
+### `cam_rejected_reads`
+
+One row per otherwise successful read rejected by the **>= 998 ms** cutoff:
+`unix_time`, `completed_unix_time`, `frame_num`, `duration_ms`, `cutoff_ms`,
+`read_ok`, and `frame_present`. The common `camera_index` column identifies the
+camera. The duration is the same monotonic measurement used by
+`cam_slow_operations`, excluding diagnostic logging after the read returns.
+
+Rejections do not write video, add `cam_frame_times` rows, or increment the
+recorded frame index. Polling continues with the normal cooldown. Raw failed
+reads retain their existing dropout handling and are not double-counted as
+rejections. This report is created only on the first rejection.
+
+At 20 Hz this is nearly twenty trigger intervals, but it is still a heuristic:
+a late genuine frame can be rejected, and an invalid fast return can pass.
+This rule does not prove exposure identity, enforce one frame per pulse, recover
+a stalled device, or impose a timeout on a blocked native call.
+
 ### `cam_timing_summary`
 
 One row approximately every **10 seconds**, plus a final partial window when
 the recording worker exits:
 
 - `unix_time`, `window_start_unix_time`, `window_seconds`, `frame_num`.
-- `read_attempts`, `read_successes`, `read_failures`, `frames_written`.
+- `read_attempts`, `read_successes`, `read_failures`, `read_rejections`,
+  `frames_written`.
 - `read_ms_total`, `read_ms_max`.
 - `process_ms_total`, `process_ms_max`.
 - `write_ms_total`, `write_ms_max`.
@@ -48,7 +69,9 @@ the recording worker exits:
   attempts, including writing, housekeeping, sleep, and scheduling delays.
 
 Counters are per window, not cumulative. A read attempt counts as successful
-only when the flag is true and the frame is non-None. `frames_written` counts
+when the raw flag is true and the frame is non-None, **including** slow reads
+that were rejected. `read_rejections` is the subset of those successes excluded
+by the cutoff; it is separate from raw `read_failures`. `frames_written` counts
 writer calls that returned without raising; OpenCV's writer does not acknowledge
 individual frames reaching disk. Counts do not verify unique sensor exposures.
 Summaries are emitted by the recording worker, not a watchdog: a blocked worker
@@ -88,7 +111,8 @@ Each camera's `rigproperties` entry retains its existing fields and adds
 - `active_operation`: operation start, frame index, and elapsed time if a call
   remains unresolved at dump time. It is also retained on an exceptional exit;
   check `worker_alive` before interpreting it as a currently executing call.
-- Thresholds, operation/event code maps, and `frame_timestamp_reference`.
+- Thresholds (including `read_reject_cutoff_ms`), operation/event code maps,
+  and `frame_timestamp_reference`.
 
 Reports and JSON diagnostics are saved through the normal session persistence
 path. They are not a separately flushed crash log; forcibly killing the process
