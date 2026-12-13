@@ -117,13 +117,16 @@ is capture-only and runs on the recording worker, only between reads:
   capture and finalizes the existing AVI.
 
 Columns: `unix_time`, `frame_num`, `event_code`, `attempt`, `duration_ms`,
-`outage_ms`, `error`, plus the common `camera_index`.
+`outage_ms`, `error_present` (`0` / `1`), plus the common `camera_index`.
+All columns are numeric for HDF5 compatibility. Nonempty error messages are
+stored in JSON under `DIAGNOSTICS.reconnect_errors`, with the matching event's
+timestamp, camera index, frame index, event code, attempt, and durations.
 
 | Event code | Meaning |
 |---|---|
 | 1 | Outage detected; an attempt follows |
 | 2 | Capture reopened, `duration_ms` = release + settle + open |
-| 3 | Reopen failed; `error` holds the exception text |
+| 3 | Reopen failed; error text is in JSON `reconnect_errors` |
 | 4 | Recovered: an accepted frame ended the outage, `outage_ms` = total |
 | 5 | Attempts exhausted; the worker raises |
 
@@ -154,6 +157,9 @@ Each camera's `rigproperties` entry retains its existing fields and adds
 - Reconnect fields: `reconnect_attempts`, `reconnect_outage_ms` (zero when no
   outage is in progress), the `reconnect_*` thresholds, and
   `reconnect_event_codes`.
+- `reconnect_errors`: error-bearing reconnect events with their original
+  numeric context and full `error` text. Empty when no reconnect error occurred;
+  text is not placed in HDF5 report columns.
 - `capture_after_reconnect`: the same best-effort capture properties for the
   reopened handle, or `null` if no reconnect has happened. `capture` keeps the
   original open, so a reopen that negotiates a different format is visible by

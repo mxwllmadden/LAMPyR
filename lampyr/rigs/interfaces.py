@@ -482,6 +482,7 @@ class CameraInterface_Arducam(AbstractInterface):
         self._last_accepted_at = None
         self._outage_since = None
         self._reconnect_attempts = 0
+        self._reconnect_errors = []
         self._capture_metadata_after_reconnect = None
 
     @staticmethod
@@ -503,6 +504,15 @@ class CameraInterface_Arducam(AbstractInterface):
                 report_type, {key: [] for key in values})
             for key, value in values.items():
                 report[key].append(value)
+
+    def _log_reconnect_event(self, *, error='', **values):
+        # Keep HDF5 report columns numeric; error text belongs in JSON.
+        if error:
+            with self.data.lock:
+                self._reconnect_errors.append(dict(
+                    camera_index=self.camera_index, **values, error=error))
+        self._log_diagnostic('cam_reconnect_events', **values,
+                             error_present=int(bool(error)))
 
     def _diagnostic_event(self, event_code):
         with self.data.lock:
@@ -641,16 +651,16 @@ class CameraInterface_Arducam(AbstractInterface):
             self._outage_since = self._last_accepted_at
         self._reconnect_attempts += 1
         outage_ms = (time.perf_counter() - self._outage_since) * 1000
-        self._log_diagnostic('cam_reconnect_events', unix_time=time.time(),
-                             frame_num=self.idx, event_code=1,
-                             attempt=self._reconnect_attempts,
-                             duration_ms=0.0, outage_ms=outage_ms, error='')
+        self._log_reconnect_event(
+            unix_time=time.time(), frame_num=self.idx, event_code=1,
+            attempt=self._reconnect_attempts,
+            duration_ms=0.0, outage_ms=outage_ms)
         if self._reconnect_attempts > self._RECONNECT_MAX_ATTEMPTS:
-            self._log_diagnostic('cam_reconnect_events', unix_time=time.time(),
-                                 frame_num=self.idx, event_code=5,
-                                 attempt=self._reconnect_attempts,
-                                 duration_ms=0.0, outage_ms=outage_ms,
-                                 error='reconnect attempts exhausted')
+            self._log_reconnect_event(
+                unix_time=time.time(), frame_num=self.idx, event_code=5,
+                attempt=self._reconnect_attempts,
+                duration_ms=0.0, outage_ms=outage_ms,
+                error='reconnect attempts exhausted')
             raise RuntimeError(
                 f'Camera {self.camera_index} accepted no frame for '
                 f'{outage_ms / 1000:.1f} s and {self._RECONNECT_MAX_ATTEMPTS} '
@@ -660,8 +670,8 @@ class CameraInterface_Arducam(AbstractInterface):
             return
         started = time.perf_counter()
         error = self._reopen_capture()
-        self._log_diagnostic(
-            'cam_reconnect_events', unix_time=time.time(), frame_num=self.idx,
+        self._log_reconnect_event(
+            unix_time=time.time(), frame_num=self.idx,
             event_code=3 if error else 2, attempt=self._reconnect_attempts,
             duration_ms=(time.perf_counter() - started) * 1000,
             outage_ms=outage_ms, error=error or '')
@@ -767,8 +777,8 @@ class CameraInterface_Arducam(AbstractInterface):
                     in_read_failure = False
                     self._last_accepted_at = time.perf_counter()
                     if self._outage_since is not None:
-                        self._log_diagnostic(
-                            'cam_reconnect_events', unix_time=readtime,
+                        self._log_reconnect_event(
+                            unix_time=readtime,
                             frame_num=self.idx, event_code=4,
                             attempt=self._reconnect_attempts, duration_ms=0.0,
                             outage_ms=(self._last_accepted_at
@@ -855,6 +865,7 @@ class CameraInterface_Arducam(AbstractInterface):
                 operation_codes=self._OPERATION_CODES.copy(),
                 event_codes=self._EVENT_CODES.copy(),
                 reconnect_attempts=self._reconnect_attempts,
+                reconnect_errors=deepcopy(self._reconnect_errors),
                 reconnect_outage_ms=(time.perf_counter() - self._outage_since)
                 * 1000 if self._outage_since is not None else 0.0,
                 reconnect_stall_s=self._RECONNECT_STALL_S,
